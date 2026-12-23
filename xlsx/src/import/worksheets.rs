@@ -3,7 +3,12 @@
 use ironcalc_base::expressions::parser::{
     new_parser_english, static_analysis::add_implicit_intersection,
 };
-use std::{collections::HashMap, io::Read, num::ParseIntError};
+use std::{
+    collections::HashMap,
+    io::Read,
+    num::ParseIntError,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use ironcalc_base::{
     expressions::{
@@ -359,6 +364,12 @@ impl SharedStringIndex {
         shared_strings.push(text.to_string());
         by_text.insert(text.to_string(), index);
         index
+    }
+
+    /// Drops the map, to be built again from the table on the next use. For when strings were
+    /// taken back out of the table (a sheet load that was abandoned and is started over).
+    fn forget(&mut self) {
+        self.by_text = None;
     }
 }
 
@@ -763,6 +774,162 @@ pub(super) struct SheetSettings {
     pub comments: Vec<Comment>,
 }
 
+/// The size, in bytes of worksheet XML, of the runs of rows a sheet is read in (see
+/// [`load_sheet`]). `0` reads every sheet from one DOM of the whole part.
+static SHEET_CHUNK_BYTES: AtomicUsize = AtomicUsize::new(256 * 1024);
+
+/// The end tag of the element a run of rows is wrapped in to be parsed on its own.
+const ROW_CHUNK_CLOSE: &str = "</sheetData>";
+
+/// A worksheet part's text around the content of its `<sheetData>` element.
+struct SheetDataSplit<'a> {
+    /// Everything up to and including the `<sheetData …>` start tag.
+    before: &'a str,
+    /// The content of `<sheetData>`: the rows.
+    rows: &'a str,
+    /// The `</sheetData>` end tag and everything after it.
+    after: &'a str,
+}
+
+/// Finds the content of `<sheetData>` in a worksheet part by its tags alone, without parsing.
+///
+/// `None` when the part does not have the plain shape this looks for (no `<sheetData>`, an empty
+/// `<sheetData/>`, a prefixed element name, …). That a `Some` really cut the element is checked
+/// by the caller, which parses `before + after` and looks at what it got.
+fn split_sheet_data(text: &str) -> Option<SheetDataSplit<'_>> {
+    const OPEN: &str = "<sheetData";
+    const CLOSE: &str = "</sheetData";
+    let bytes = text.as_bytes();
+    let is_name_end = |b: u8| matches!(b, b'>' | b' ' | b'\t' | b'\r' | b'\n');
+
+    let open = text.find(OPEN)?;
+    let mut i = open + OPEN.len();
+    if !is_name_end(*bytes.get(i)?) {
+        return None;
+    }
+    // The end of the start tag: the first `>` that is not inside a quoted attribute value.
+    let mut quote: Option<u8> = None;
+    let rows_start = loop {
+        let b = *bytes.get(i)?;
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => break i + 1,
+                _ => {}
+            },
+        }
+        i += 1;
+    };
+    if bytes[rows_start - 2] == b'/' {
+        // `<sheetData/>`: there are no rows
+        return None;
+    }
+
+    let close = text.rfind(CLOSE)?;
+    if close < rows_start || !is_name_end(*bytes.get(close + CLOSE.len())?) {
+        return None;
+    }
+    Some(SheetDataSplit {
+        before: &text[..rows_start],
+        rows: &text[rows_start..close],
+        after: &text[close..],
+    })
+}
+
+/// The content of `<sheetData>` in runs of whole rows of about `target_bytes` each.
+///
+/// A run ends right after a `</row>`. The runs are consecutive and together are the whole text.
+/// White space after the last row stays with the last run.
+struct RowChunks<'a> {
+    rest: &'a str,
+    target_bytes: usize,
+}
+
+impl<'a> RowChunks<'a> {
+    fn new(rows: &'a str, target_bytes: usize) -> Self {
+        RowChunks {
+            rest: rows,
+            target_bytes,
+        }
+    }
+}
+
+impl<'a> Iterator for RowChunks<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        const ROW_END: &[u8] = b"</row>";
+        if self.rest.is_empty() {
+            return None;
+        }
+        let bytes = self.rest.as_bytes();
+        let from = self.target_bytes.min(bytes.len());
+        // `</row>` is ASCII, so the byte after it is always a character boundary.
+        let mut cut = match bytes[from..]
+            .windows(ROW_END.len())
+            .position(|window| window == ROW_END)
+        {
+            Some(at) => from + at + ROW_END.len(),
+            None => bytes.len(),
+        };
+        if bytes[cut..].iter().all(|b| b.is_ascii_whitespace()) {
+            cut = bytes.len();
+        }
+        let (chunk, rest) = self.rest.split_at(cut);
+        self.rest = rest;
+        Some(chunk)
+    }
+}
+
+/// The start tag of the element a run of rows is wrapped in to be parsed on its own: a
+/// `<sheetData>` that declares every namespace in scope at the real one, so that prefixed names
+/// in the rows (`x14ac:dyDescent`, …) resolve as they do in the whole part.
+fn row_chunk_open_tag(sheet_data: Node) -> String {
+    let mut tag = String::from("<sheetData");
+    for namespace in sheet_data.namespaces() {
+        let prefix = namespace.name();
+        if prefix == Some("xml") {
+            // always bound, and may not be declared
+            continue;
+        }
+        let uri = namespace
+            .uri()
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;");
+        match prefix {
+            Some(prefix) => {
+                tag.push_str(" xmlns:");
+                tag.push_str(prefix);
+            }
+            None => tag.push_str(" xmlns"),
+        }
+        tag.push_str("=\"");
+        tag.push_str(&uri);
+        tag.push('"');
+    }
+    tag.push('>');
+    tag
+}
+
+/// Loads one worksheet part.
+///
+/// The rows of a sheet are most of its XML, and a DOM of them takes several times the size of
+/// the text: a 43 MB part (69,000 rows of seven cells) needs a few hundred MB for the moment it
+/// is loaded. So the part is read in two steps when it has the usual shape: everything around
+/// the rows (dimension, views, columns, merged cells, conditional formatting, …) from a DOM of
+/// the part with the content of `<sheetData>` cut out, and the rows themselves from one small
+/// DOM per run of rows ([`RowChunks`]). Both steps go through the same code as before
+/// ([`parse_sheet`]); only where the row nodes come from differs.
+///
+/// If the part does not have that shape, or reading it that way fails for any reason, it is
+/// read from one DOM of the whole part, as it always was. A cut in the wrong place cannot go
+/// unnoticed: the run of rows before it is then not well-formed on its own.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_sheet<R: Read + std::io::Seek>(
     archive: &mut zip::read::ZipArchive<R>,
@@ -776,14 +943,76 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     theme: &Theme,
     dxfs: &mut Vec<Dxf>,
 ) -> Result<(Worksheet, bool), XlsxError> {
+    let mut text = String::new();
+    archive.by_name(path)?.read_to_string(&mut text)?;
+
+    let chunk_bytes = SHEET_CHUNK_BYTES.load(Ordering::Relaxed);
+    if chunk_bytes != 0 {
+        if let Some(split) = split_sheet_data(&text) {
+            let shared_strings_len = shared_strings.len();
+            let dxfs_len = dxfs.len();
+            let around_rows = [split.before, split.after].concat();
+            let loaded = parse_sheet(
+                &around_rows,
+                Some(split.rows),
+                chunk_bytes,
+                &settings,
+                worksheets,
+                tables,
+                shared_strings,
+                string_index,
+                &defined_names,
+                theme,
+                dxfs,
+            );
+            if loaded.is_ok() {
+                return loaded;
+            }
+            // Leave no trace of the failed attempt, then read the part the plain way.
+            shared_strings.truncate(shared_strings_len);
+            string_index.forget();
+            dxfs.truncate(dxfs_len);
+        }
+    }
+    parse_sheet(
+        &text,
+        None,
+        chunk_bytes,
+        &settings,
+        worksheets,
+        tables,
+        shared_strings,
+        string_index,
+        &defined_names,
+        theme,
+        dxfs,
+    )
+}
+
+/// Builds the worksheet from the XML of its part.
+///
+/// `text` is the whole part and `rows_text` is `None`; or `text` is the part with the content
+/// of `<sheetData>` cut out, and `rows_text` is that content, to be read in runs of rows of
+/// about `chunk_bytes` (see [`load_sheet`]).
+#[allow(clippy::too_many_arguments)]
+fn parse_sheet(
+    text: &str,
+    rows_text: Option<&str>,
+    chunk_bytes: usize,
+    settings: &SheetSettings,
+    worksheets: &[String],
+    tables: &HashMap<String, Table>,
+    shared_strings: &mut Vec<String>,
+    string_index: &mut SharedStringIndex,
+    defined_names: &[DefinedNameS],
+    theme: &Theme,
+    dxfs: &mut Vec<Dxf>,
+) -> Result<(Worksheet, bool), XlsxError> {
     let sheet_name = &settings.name;
     let sheet_id = settings.id;
     let state = &settings.state;
 
-    let mut file = archive.by_name(path)?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    let doc = roxmltree::Document::parse(&text)?;
+    let doc = roxmltree::Document::parse(text)?;
     let ws = doc
         .root()
         .first_child()
@@ -823,358 +1052,392 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     // Cells part of an array formula
     let mut array_cell = HashMap::new();
 
-    for row in sheet_data_nodes.children() {
-        // This is the row number 1-indexed
-        let mut row_index = match get_attribute(&row, "r") {
-            Ok(s) => Some(s.parse::<i32>()?),
-            Err(_) => None,
-        };
-        // `spans` is not used in IronCalc at the moment (it's an optimization)
-        // let spans = row.attribute("spans");
-        // This is the height of the row
-        let has_height_attribute;
-        let height = match row.attribute("ht") {
-            Some(s) => {
-                has_height_attribute = true;
-                s.parse::<f64>().unwrap_or(default_row_height)
+    // Where the rows come from. With `rows_text` the part's `<sheetData>` content was cut out of
+    // `text` before it was parsed: the rows are then read from one small DOM per run of rows, so
+    // the memory this takes does not grow with the size of the sheet. Without it, they are the
+    // children of `<sheetData>` in the DOM of the whole part.
+    let chunk_open = match rows_text {
+        Some(_) => {
+            if sheet_data_nodes.first_child().is_some() {
+                return Err(XlsxError::Xml(
+                    "sheetData was not cut out of the worksheet XML".to_string(),
+                ));
             }
-            None => {
-                has_height_attribute = false;
-                default_row_height
-            }
-        };
-        let custom_height = get_bool_false(row, "customHeight");
-        // The height of the row is always the visible height of the row
-        // If custom_height is false that means the height was calculated automatically:
-        // for example because a cell has many lines or a larger font
-
-        let row_style = match row.attribute("s") {
-            Some(s) => s.parse::<i32>().unwrap_or(0),
-            None => 0,
-        };
-        let custom_format = get_bool_false(row, "customFormat");
-        let hidden = get_bool_false(row, "hidden");
-
-        if let Some(row_index) = row_index {
-            if custom_height || custom_format || row_style != 0 || has_height_attribute || hidden {
-                rows.push(Row {
-                    r: row_index,
-                    height,
-                    s: row_style,
-                    custom_height,
-                    custom_format,
-                    hidden,
-                });
-            }
+            row_chunk_open_tag(sheet_data_nodes)
         }
-
-        // Unused attributes:
-        // * thickBot, thickTop, ph, collapsed, outlineLevel
-
-        let mut data_row = HashMap::new();
-
-        // 18.3.1.4 c (Cell)
-        // Child Elements:
-        // * v: Cell value
-        // * is: Rich Text Inline
-        // * f: Formula
-        // Attributes:
-        // r: reference. A1 style
-        // s: style index
-        // t: cell type
-        // cm: cell metadata (used for dynamic arrays)
-        // vm: value metadata (used for #SPILL! and #CALC! errors)
-        // ph: Show Phonetic, unused
-        for cell in row.children() {
-            let cell_ref = get_attribute(&cell, "r")?;
-            let (r_index, column_index) = parse_cell_reference(cell_ref).map_err(XlsxError::Xml)?;
-            // Update the row_index if it was not set before
-            if row_index.is_none() {
-                row_index = Some(r_index);
+        None => String::new(),
+    };
+    let mut row_chunks = rows_text.map(|rows| RowChunks::new(rows, chunk_bytes));
+    loop {
+        let chunk_text;
+        let chunk_doc;
+        let rows_parent = match row_chunks.as_mut() {
+            None => sheet_data_nodes,
+            Some(chunks) => {
+                let Some(chunk) = chunks.next() else {
+                    break;
+                };
+                chunk_text = [chunk_open.as_str(), chunk, ROW_CHUNK_CLOSE].concat();
+                chunk_doc = roxmltree::Document::parse(&chunk_text)?;
+                chunk_doc.root_element()
             }
-
-            let value_metadata = cell.attribute("vm");
-
-            // We check the value "v" child.
-            let vs: Vec<Node> = cell.children().filter(|n| n.has_tag_name("v")).collect();
-            let cell_value = if vs.len() == 1 {
-                Some(vs[0].text().unwrap_or(""))
-            } else {
-                None
+        };
+        for row in rows_parent.children() {
+            // This is the row number 1-indexed
+            let mut row_index = match get_attribute(&row, "r") {
+                Ok(s) => Some(s.parse::<i32>()?),
+                Err(_) => None,
             };
-
-            // <c r="A1" t="inlineStr">
-            //   <is>
-            //     <t>Hello, World!</t>
-            //   </is>
-            // </c>
-            let cell_rich_text_nodes: Vec<Node> =
-                cell.children().filter(|n| n.has_tag_name("is")).collect();
-            let cell_rich_text = if cell_rich_text_nodes.is_empty() {
-                None
-            } else {
-                let texts: Vec<String> = cell_rich_text_nodes[0]
-                    .descendants()
-                    .filter(|n| n.has_tag_name("t"))
-                    .filter_map(|n| n.text())
-                    .map(|s| s.to_string())
-                    .collect();
-
-                Some(texts.join(""))
-            };
-
-            let cell_metadata = cell.attribute("cm");
-            let is_dynamic_array = cell_metadata == Some("1");
-
-            // type, the default type being "n" for number
-            // If the cell does not have a value is an empty cell
-            let cell_type = match cell.attribute("t") {
-                Some(t) => t,
+            // `spans` is not used in IronCalc at the moment (it's an optimization)
+            // let spans = row.attribute("spans");
+            // This is the height of the row
+            let has_height_attribute;
+            let height = match row.attribute("ht") {
+                Some(s) => {
+                    has_height_attribute = true;
+                    s.parse::<f64>().unwrap_or(default_row_height)
+                }
                 None => {
-                    if cell_value.is_none() {
-                        "empty"
-                    } else {
-                        "n"
-                    }
+                    has_height_attribute = false;
+                    default_row_height
                 }
             };
+            let custom_height = get_bool_false(row, "customHeight");
+            // The height of the row is always the visible height of the row
+            // If custom_height is false that means the height was calculated automatically:
+            // for example because a cell has many lines or a larger font
 
-            // style index, the default style is 0
-            let cell_style = match cell.attribute("s") {
+            let row_style = match row.attribute("s") {
                 Some(s) => s.parse::<i32>().unwrap_or(0),
                 None => 0,
             };
+            let custom_format = get_bool_false(row, "customFormat");
+            let hidden = get_bool_false(row, "hidden");
 
-            // Check for formula
-            // In Excel some formulas are shared and some are not, but in IronCalc all formulas are shared
-            // A cell with a "non-shared" formula is like:
-            // <c r="E3">
-            //   <f>C2+1</f>
-            //   <v>3</v>
-            // </c>
-            // A cell with a shared formula will be either an "anchor" cell:
-            // <c r="D2">
-            //   <f t="shared" ref="D2:D3" si="0">C2+1</f>
-            //   <v>3</v>
-            // </c>
-            // Or a child cell:
-            // <c r="D3">
-            //   <f t="shared" si="0"/>
-            //   <v>4</v>
-            // </c>
-            // In IronCalc two cells have the same formula iff the R1C1 representation is the same
-            // TODO: This algorithm could end up with "repeated" shared formulas
-            //       We could solve that with a second transversal.
-
-            // In Excel a volatile spill formula might have an f element in the spilled cells.
-            // But it is not a shared formula. For example:
-            // <c r="A19" s="3" cm="1">
-            //   <f t="array" aca="1" ref="A19:C21" ca="1">_xlfn.RANDARRAY(3,3, 0, 100,TRUE)</f>
-            //   <v>52</v>
-            // </c>
-            // <c r="B19" s="3">
-            //   <f ca="1"/>
-            //   <v>20</v>
-            // </c>
-            // <c r="C19" s="3">
-            //   <f ca="1"/>
-            //   <v>41</v>
-            // </c>
-            // aca: Always Calculate Array
-            // ca: Calculate Always
-            // Those are hints Excel uses to always calculate volatiles
-            // We do not use those in IronCalc
-            let fs: Vec<Node> = cell.children().filter(|n| n.has_tag_name("f")).collect();
-            let mut formula_index = -1;
-            let mut array_kind = CellArrayKind::None;
-            if fs.len() == 1 {
-                // formula types:
-                // 18.18.6 ST_CellFormulaType (Formula Type)
-                // array (Array Formula) Formula is an array formula.
-                // dataTable (Table Formula) Formula is a data table formula.
-                // normal (Normal) Formula is a regular cell formula. (Default)
-                // shared (Shared Formula) Formula is part of a shared formula.
-                let formula_node = fs[0];
-                let mut formula_type = formula_node.attribute("t").unwrap_or("normal");
-                let formula_ref = formula_node.attribute("ref");
-                if formula_node.attribute("ca") == Some("1")
-                    && formula_node.text().is_none()
-                    && !formula_node.children().any(|n| n.is_element())
-                {
-                    // This is a volatile formula that needs to be recalculated at each calculation.
-                    // exit the if statement
-                    // <f ca="1"/>
-                    formula_type = "hint-volatile";
-                }
-                match formula_type {
-                    "shared" => {
-                        // We have a shared formula
-                        let si = get_attribute(&formula_node, "si")?;
-                        let si = si.parse::<i32>()?;
-                        match formula_ref {
-                            Some(_) => {
-                                // It's the anchor cell. We do not use the ref attribute in IronCalc
-                                let formula = formula_node.text().unwrap_or("").to_string();
-                                let context = format!("{sheet_name}!{cell_ref}");
-                                let formula = from_a1_to_rc(
-                                    formula,
-                                    worksheets,
-                                    context,
-                                    tables.clone(),
-                                    defined_names.clone(),
-                                    false,
-                                )?;
-                                match index_map.get(&si) {
-                                    Some(index) => {
-                                        // The index for that formula already exists meaning we bumped into a daughter cell first
-                                        // TODO: Worth assert the content is a placeholder?
-                                        formula_index = *index;
-                                        shared_formulas.insert(formula_index as usize, formula);
-                                    }
-                                    None => {
-                                        // We haven't met any of the daughter cells
-                                        match get_formula_index(&formula, &shared_formulas) {
-                                            // The formula is already present, use that index
-                                            Some(index) => {
-                                                formula_index = index;
-                                            }
-                                            None => {
-                                                shared_formulas.push(formula);
-                                                formula_index = shared_formulas.len() as i32 - 1;
-                                            }
-                                        };
-                                        index_map.insert(si, formula_index);
-                                    }
-                                }
-                            }
-                            None => {
-                                // It's a daughter cell
-                                match index_map.get(&si) {
-                                    Some(index) => {
-                                        formula_index = *index;
-                                    }
-                                    None => {
-                                        // Haven't bumped into the anchor cell yet. We insert a placeholder.
-                                        // Note that it is perfectly possible that the formula of the anchor cell
-                                        // is already in the set of array formulas. This will lead to the above mention duplicity.
-                                        // This is not a problem
-                                        let placeholder = "".to_string();
-                                        shared_formulas.push(placeholder);
-                                        formula_index = shared_formulas.len() as i32 - 1;
-                                        index_map.insert(si, formula_index);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "dataTable" => {
-                        return Err(XlsxError::NotImplemented("data table formulas".to_string()));
-                    }
-                    "array" => {
-                        let range = match formula_ref {
-                            Some(r) => r,
-                            None => {
-                                return Err(XlsxError::Xml(
-                                    "Array formulas must have a ref attribute".to_string(),
-                                ))
-                            }
-                        };
-                        // The reference is the set of cell it spills into.
-                        let (row1, column1, row2, column2) = parse_range(range)
-                            .map_err(|_| XlsxError::Xml(format!("Invalid range: {}", range)))?;
-                        // (row1, colum1) has to be this cell. We need to mark all the other ones as part of the array formula
-                        if row1 != r_index || column1 != column_index {
-                            return Err(XlsxError::Xml(
-                                "The first cell of the range of an array formula must be the anchor cell".to_string(),
-                            ));
-                        }
-                        for r in row1..=row2 {
-                            for c in column1..=column2 {
-                                if r == row1 && c == column1 {
-                                    // skip the anchor cell
-                                    continue;
-                                }
-                                array_cell.insert((r, c), (r_index, column_index));
-                            }
-                        }
-                        if is_dynamic_array {
-                            array_kind =
-                                CellArrayKind::DynamicArray(column2 - column1 + 1, row2 - row1 + 1);
-                        } else {
-                            array_kind =
-                                CellArrayKind::ArrayFormula(column2 - column1 + 1, row2 - row1 + 1);
-                        }
-                        let formula = formula_node.text().unwrap_or("").to_string();
-                        let context = format!("{sheet_name}!{cell_ref}");
-                        let formula = from_a1_to_rc(
-                            formula,
-                            worksheets,
-                            context,
-                            tables.clone(),
-                            defined_names.clone(),
-                            true,
-                        )?;
-
-                        match get_formula_index(&formula, &shared_formulas) {
-                            Some(index) => formula_index = index,
-                            None => {
-                                shared_formulas.push(formula);
-                                formula_index = shared_formulas.len() as i32 - 1;
-                            }
-                        }
-                    }
-                    "normal" => {
-                        // Its a cell with a simple formula
-                        let formula = formula_node.text().unwrap_or("").to_string();
-                        let context = format!("{sheet_name}!{cell_ref}");
-                        let formula = from_a1_to_rc(
-                            formula,
-                            worksheets,
-                            context,
-                            tables.clone(),
-                            defined_names.clone(),
-                            false,
-                        )?;
-
-                        match get_formula_index(&formula, &shared_formulas) {
-                            Some(index) => formula_index = index,
-                            None => {
-                                shared_formulas.push(formula);
-                                formula_index = shared_formulas.len() as i32 - 1;
-                            }
-                        }
-                    }
-                    "hint-volatile" => {}
-                    _ => {
-                        return Err(XlsxError::Xml(format!(
-                            "Invalid formula type {formula_type:?}.",
-                        )));
-                    }
+            if let Some(row_index) = row_index {
+                if custom_height || custom_format || row_style != 0 || has_height_attribute || hidden {
+                    rows.push(Row {
+                        r: row_index,
+                        height,
+                        s: row_style,
+                        custom_height,
+                        custom_format,
+                        hidden,
+                    });
                 }
             }
-            let anchor_cell = array_cell.get(&(r_index, column_index)).cloned();
-            let cell = get_cell_from_excel(
-                cell_value,
-                value_metadata,
-                cell_type,
-                cell_style,
-                formula_index,
-                sheet_name,
-                cell_ref,
-                shared_strings,
-                string_index,
-                cell_rich_text,
-                anchor_cell,
-                array_kind,
-            );
-            data_row.insert(column_index, cell);
+
+            // Unused attributes:
+            // * thickBot, thickTop, ph, collapsed, outlineLevel
+
+            let mut data_row = HashMap::new();
+
+            // 18.3.1.4 c (Cell)
+            // Child Elements:
+            // * v: Cell value
+            // * is: Rich Text Inline
+            // * f: Formula
+            // Attributes:
+            // r: reference. A1 style
+            // s: style index
+            // t: cell type
+            // cm: cell metadata (used for dynamic arrays)
+            // vm: value metadata (used for #SPILL! and #CALC! errors)
+            // ph: Show Phonetic, unused
+            for cell in row.children() {
+                let cell_ref = get_attribute(&cell, "r")?;
+                let (r_index, column_index) = parse_cell_reference(cell_ref).map_err(XlsxError::Xml)?;
+                // Update the row_index if it was not set before
+                if row_index.is_none() {
+                    row_index = Some(r_index);
+                }
+
+                let value_metadata = cell.attribute("vm");
+
+                // We check the value "v" child.
+                let vs: Vec<Node> = cell.children().filter(|n| n.has_tag_name("v")).collect();
+                let cell_value = if vs.len() == 1 {
+                    Some(vs[0].text().unwrap_or(""))
+                } else {
+                    None
+                };
+
+                // <c r="A1" t="inlineStr">
+                //   <is>
+                //     <t>Hello, World!</t>
+                //   </is>
+                // </c>
+                let cell_rich_text_nodes: Vec<Node> =
+                    cell.children().filter(|n| n.has_tag_name("is")).collect();
+                let cell_rich_text = if cell_rich_text_nodes.is_empty() {
+                    None
+                } else {
+                    let texts: Vec<String> = cell_rich_text_nodes[0]
+                        .descendants()
+                        .filter(|n| n.has_tag_name("t"))
+                        .filter_map(|n| n.text())
+                        .map(|s| s.to_string())
+                        .collect();
+
+                    Some(texts.join(""))
+                };
+
+                let cell_metadata = cell.attribute("cm");
+                let is_dynamic_array = cell_metadata == Some("1");
+
+                // type, the default type being "n" for number
+                // If the cell does not have a value is an empty cell
+                let cell_type = match cell.attribute("t") {
+                    Some(t) => t,
+                    None => {
+                        if cell_value.is_none() {
+                            "empty"
+                        } else {
+                            "n"
+                        }
+                    }
+                };
+
+                // style index, the default style is 0
+                let cell_style = match cell.attribute("s") {
+                    Some(s) => s.parse::<i32>().unwrap_or(0),
+                    None => 0,
+                };
+
+                // Check for formula
+                // In Excel some formulas are shared and some are not, but in IronCalc all formulas are shared
+                // A cell with a "non-shared" formula is like:
+                // <c r="E3">
+                //   <f>C2+1</f>
+                //   <v>3</v>
+                // </c>
+                // A cell with a shared formula will be either an "anchor" cell:
+                // <c r="D2">
+                //   <f t="shared" ref="D2:D3" si="0">C2+1</f>
+                //   <v>3</v>
+                // </c>
+                // Or a child cell:
+                // <c r="D3">
+                //   <f t="shared" si="0"/>
+                //   <v>4</v>
+                // </c>
+                // In IronCalc two cells have the same formula iff the R1C1 representation is the same
+                // TODO: This algorithm could end up with "repeated" shared formulas
+                //       We could solve that with a second transversal.
+
+                // In Excel a volatile spill formula might have an f element in the spilled cells.
+                // But it is not a shared formula. For example:
+                // <c r="A19" s="3" cm="1">
+                //   <f t="array" aca="1" ref="A19:C21" ca="1">_xlfn.RANDARRAY(3,3, 0, 100,TRUE)</f>
+                //   <v>52</v>
+                // </c>
+                // <c r="B19" s="3">
+                //   <f ca="1"/>
+                //   <v>20</v>
+                // </c>
+                // <c r="C19" s="3">
+                //   <f ca="1"/>
+                //   <v>41</v>
+                // </c>
+                // aca: Always Calculate Array
+                // ca: Calculate Always
+                // Those are hints Excel uses to always calculate volatiles
+                // We do not use those in IronCalc
+                let fs: Vec<Node> = cell.children().filter(|n| n.has_tag_name("f")).collect();
+                let mut formula_index = -1;
+                let mut array_kind = CellArrayKind::None;
+                if fs.len() == 1 {
+                    // formula types:
+                    // 18.18.6 ST_CellFormulaType (Formula Type)
+                    // array (Array Formula) Formula is an array formula.
+                    // dataTable (Table Formula) Formula is a data table formula.
+                    // normal (Normal) Formula is a regular cell formula. (Default)
+                    // shared (Shared Formula) Formula is part of a shared formula.
+                    let formula_node = fs[0];
+                    let mut formula_type = formula_node.attribute("t").unwrap_or("normal");
+                    let formula_ref = formula_node.attribute("ref");
+                    if formula_node.attribute("ca") == Some("1")
+                        && formula_node.text().is_none()
+                        && !formula_node.children().any(|n| n.is_element())
+                    {
+                        // This is a volatile formula that needs to be recalculated at each calculation.
+                        // exit the if statement
+                        // <f ca="1"/>
+                        formula_type = "hint-volatile";
+                    }
+                    match formula_type {
+                        "shared" => {
+                            // We have a shared formula
+                            let si = get_attribute(&formula_node, "si")?;
+                            let si = si.parse::<i32>()?;
+                            match formula_ref {
+                                Some(_) => {
+                                    // It's the anchor cell. We do not use the ref attribute in IronCalc
+                                    let formula = formula_node.text().unwrap_or("").to_string();
+                                    let context = format!("{sheet_name}!{cell_ref}");
+                                    let formula = from_a1_to_rc(
+                                        formula,
+                                        worksheets,
+                                        context,
+                                        tables.clone(),
+                                        defined_names.to_vec(),
+                                        false,
+                                    )?;
+                                    match index_map.get(&si) {
+                                        Some(index) => {
+                                            // The index for that formula already exists meaning we bumped into a daughter cell first
+                                            // TODO: Worth assert the content is a placeholder?
+                                            formula_index = *index;
+                                            shared_formulas.insert(formula_index as usize, formula);
+                                        }
+                                        None => {
+                                            // We haven't met any of the daughter cells
+                                            match get_formula_index(&formula, &shared_formulas) {
+                                                // The formula is already present, use that index
+                                                Some(index) => {
+                                                    formula_index = index;
+                                                }
+                                                None => {
+                                                    shared_formulas.push(formula);
+                                                    formula_index = shared_formulas.len() as i32 - 1;
+                                                }
+                                            };
+                                            index_map.insert(si, formula_index);
+                                        }
+                                    }
+                                }
+                                None => {
+                                    // It's a daughter cell
+                                    match index_map.get(&si) {
+                                        Some(index) => {
+                                            formula_index = *index;
+                                        }
+                                        None => {
+                                            // Haven't bumped into the anchor cell yet. We insert a placeholder.
+                                            // Note that it is perfectly possible that the formula of the anchor cell
+                                            // is already in the set of array formulas. This will lead to the above mention duplicity.
+                                            // This is not a problem
+                                            let placeholder = "".to_string();
+                                            shared_formulas.push(placeholder);
+                                            formula_index = shared_formulas.len() as i32 - 1;
+                                            index_map.insert(si, formula_index);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "dataTable" => {
+                            return Err(XlsxError::NotImplemented("data table formulas".to_string()));
+                        }
+                        "array" => {
+                            let range = match formula_ref {
+                                Some(r) => r,
+                                None => {
+                                    return Err(XlsxError::Xml(
+                                        "Array formulas must have a ref attribute".to_string(),
+                                    ))
+                                }
+                            };
+                            // The reference is the set of cell it spills into.
+                            let (row1, column1, row2, column2) = parse_range(range)
+                                .map_err(|_| XlsxError::Xml(format!("Invalid range: {}", range)))?;
+                            // (row1, colum1) has to be this cell. We need to mark all the other ones as part of the array formula
+                            if row1 != r_index || column1 != column_index {
+                                return Err(XlsxError::Xml(
+                                    "The first cell of the range of an array formula must be the anchor cell".to_string(),
+                                ));
+                            }
+                            for r in row1..=row2 {
+                                for c in column1..=column2 {
+                                    if r == row1 && c == column1 {
+                                        // skip the anchor cell
+                                        continue;
+                                    }
+                                    array_cell.insert((r, c), (r_index, column_index));
+                                }
+                            }
+                            if is_dynamic_array {
+                                array_kind =
+                                    CellArrayKind::DynamicArray(column2 - column1 + 1, row2 - row1 + 1);
+                            } else {
+                                array_kind =
+                                    CellArrayKind::ArrayFormula(column2 - column1 + 1, row2 - row1 + 1);
+                            }
+                            let formula = formula_node.text().unwrap_or("").to_string();
+                            let context = format!("{sheet_name}!{cell_ref}");
+                            let formula = from_a1_to_rc(
+                                formula,
+                                worksheets,
+                                context,
+                                tables.clone(),
+                                defined_names.to_vec(),
+                                true,
+                            )?;
+
+                            match get_formula_index(&formula, &shared_formulas) {
+                                Some(index) => formula_index = index,
+                                None => {
+                                    shared_formulas.push(formula);
+                                    formula_index = shared_formulas.len() as i32 - 1;
+                                }
+                            }
+                        }
+                        "normal" => {
+                            // Its a cell with a simple formula
+                            let formula = formula_node.text().unwrap_or("").to_string();
+                            let context = format!("{sheet_name}!{cell_ref}");
+                            let formula = from_a1_to_rc(
+                                formula,
+                                worksheets,
+                                context,
+                                tables.clone(),
+                                defined_names.to_vec(),
+                                false,
+                            )?;
+
+                            match get_formula_index(&formula, &shared_formulas) {
+                                Some(index) => formula_index = index,
+                                None => {
+                                    shared_formulas.push(formula);
+                                    formula_index = shared_formulas.len() as i32 - 1;
+                                }
+                            }
+                        }
+                        "hint-volatile" => {}
+                        _ => {
+                            return Err(XlsxError::Xml(format!(
+                                "Invalid formula type {formula_type:?}.",
+                            )));
+                        }
+                    }
+                }
+                let anchor_cell = array_cell.get(&(r_index, column_index)).cloned();
+                let cell = get_cell_from_excel(
+                    cell_value,
+                    value_metadata,
+                    cell_type,
+                    cell_style,
+                    formula_index,
+                    sheet_name,
+                    cell_ref,
+                    shared_strings,
+                    string_index,
+                    cell_rich_text,
+                    anchor_cell,
+                    array_kind,
+                );
+                data_row.insert(column_index, cell);
+            }
+            if let Some(row_index) = row_index {
+                sheet_data.insert(row_index, data_row);
+            } else {
+                return Err(XlsxError::Xml(
+                    "Row without a row index (r attribute)".to_string(),
+                ));
+            }
         }
-        if let Some(row_index) = row_index {
-            sheet_data.insert(row_index, data_row);
-        } else {
-            return Err(XlsxError::Xml(
-                "Row without a row index (r attribute)".to_string(),
-            ));
+        if row_chunks.is_none() {
+            break;
         }
     }
 
@@ -1208,7 +1471,7 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
             state: state.to_owned(),
             color,
             merge_cells,
-            comments: settings.comments,
+            comments: settings.comments.clone(),
             frozen_rows: sheet_view.frozen_rows,
             frozen_columns: sheet_view.frozen_columns,
             show_grid_lines: sheet_view.show_grid_lines,
@@ -1301,7 +1564,151 @@ pub(super) fn load_sheets<R: Read + std::io::Seek>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{atomic::Ordering, Mutex};
+
+    use super::{split_sheet_data, RowChunks, SHEET_CHUNK_BYTES};
+    use crate::import::load_from_xlsx_bytes;
     use crate::import::worksheets::parse_reference;
+
+    /// The tests that set [`SHEET_CHUNK_BYTES`] take this, so that one does not change the size
+    /// under the other. (Any size must load the same workbook, so other tests do not care.)
+    static CHUNK_SIZE_TESTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn row_chunks_end_after_a_row() {
+        let rows = r#"<row r="1"><c r="A1"/></row><row r="2"/><row r="3"><c r="A3"/></row>  "#;
+        // As small as they get: a run ends after a `</row>`, so a row without an end tag of its
+        // own goes with the next one, and white space after the last row stays with it.
+        let chunks: Vec<&str> = RowChunks::new(rows, 1).collect();
+        assert_eq!(
+            chunks,
+            vec![
+                r#"<row r="1"><c r="A1"/></row>"#,
+                r#"<row r="2"/><row r="3"><c r="A3"/></row>  "#,
+            ]
+        );
+        // Whatever the size, the runs together are the whole text.
+        for target in [0, 1, 7, 30, 1000] {
+            let joined: String = RowChunks::new(rows, target).collect();
+            assert_eq!(joined, rows);
+        }
+        assert_eq!(RowChunks::new("", 10).count(), 0);
+        // The size may land inside a multi-byte character.
+        let hebrew = "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>שלום</t></is></c></row><row r=\"2\"></row>";
+        for target in 0..hebrew.len() + 2 {
+            let joined: String = RowChunks::new(hebrew, target).collect();
+            assert_eq!(joined, hebrew);
+        }
+    }
+
+    #[test]
+    fn split_sheet_data_finds_the_rows() {
+        let text = r#"<worksheet xmlns="m"><dimension ref="A1"/><sheetData><row r="1"/></sheetData><mergeCells/></worksheet>"#;
+        let split = split_sheet_data(text).unwrap();
+        assert_eq!(
+            split.before,
+            r#"<worksheet xmlns="m"><dimension ref="A1"/><sheetData>"#
+        );
+        assert_eq!(split.rows, r#"<row r="1"/>"#);
+        assert_eq!(split.after, "</sheetData><mergeCells/></worksheet>");
+
+        // Attributes on the start tag, one with a `>` in its value; white space in the end tag.
+        let text =
+            "<worksheet><sheetData a='x>y' b=\"1\">\n<row r=\"1\"/>\n</sheetData ></worksheet>";
+        let split = split_sheet_data(text).unwrap();
+        assert_eq!(split.before, "<worksheet><sheetData a='x>y' b=\"1\">");
+        assert_eq!(split.rows, "\n<row r=\"1\"/>\n");
+        assert_eq!(split.after, "</sheetData ></worksheet>");
+
+        // Shapes it leaves to the whole-part reading.
+        assert!(split_sheet_data("<worksheet><sheetData/></worksheet>").is_none());
+        assert!(split_sheet_data("<worksheet><sheetData /></worksheet>").is_none());
+        assert!(split_sheet_data(
+            "<worksheet><x:sheetData><x:row r=\"1\"/></x:sheetData></worksheet>"
+        )
+        .is_none());
+        assert!(split_sheet_data("<worksheet><sheetDataX></sheetDataX></worksheet>").is_none());
+        assert!(split_sheet_data("<worksheet/>").is_none());
+    }
+
+    /// Every workbook under `tests/` loads to the same thing whether its sheets are read one row
+    /// at a time, in runs of rows, or from one DOM of the whole part.
+    #[test]
+    fn sheets_load_the_same_in_chunks_of_rows() {
+        let _guard = CHUNK_SIZE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let default_bytes = SHEET_CHUNK_BYTES.load(Ordering::Relaxed);
+        let mut compared = 0;
+        for entry in std::fs::read_dir("tests").unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("xlsx") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let load = |chunk_bytes: usize| {
+                SHEET_CHUNK_BYTES.store(chunk_bytes, Ordering::Relaxed);
+                load_from_xlsx_bytes(&bytes, "workbook", "en", "UTC").map_err(|e| e.to_string())
+            };
+            let whole = load(0);
+            for chunk_bytes in [1, 300, default_bytes] {
+                assert_eq!(
+                    load(chunk_bytes),
+                    whole,
+                    "{} in chunks of {chunk_bytes} bytes",
+                    path.display()
+                );
+            }
+            compared += 1;
+        }
+        SHEET_CHUNK_BYTES.store(default_bytes, Ordering::Relaxed);
+        assert!(compared > 5, "the test workbooks were not found");
+    }
+
+    /// A cut in the wrong place (here: at a `</row>` inside a comment) leaves a run of rows that
+    /// is not well-formed. The sheet is then read from one DOM, and nothing of the first attempt
+    /// is left behind: this sheet has formula string results, which add shared strings as the
+    /// rows load.
+    #[test]
+    fn a_sheet_that_cannot_be_read_in_chunks_is_read_whole() {
+        use std::io::{Cursor, Read, Write};
+
+        let original = std::fs::read("tests/dynamic_arrays.xlsx").unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(&original[..])).unwrap();
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut changed = false;
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).unwrap();
+            let name = file.name().to_string();
+            if file.is_dir() {
+                writer
+                    .add_directory(name, zip::write::FileOptions::default())
+                    .unwrap();
+                continue;
+            }
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).unwrap();
+            if name == "xl/worksheets/sheet1.xml" {
+                let xml = String::from_utf8(content).unwrap();
+                let at = xml.rfind("<v>").unwrap();
+                content = format!("{}<!-- </row> -->{}", &xml[..at], &xml[at..]).into_bytes();
+                changed = true;
+            }
+            writer
+                .start_file(name, zip::write::FileOptions::default())
+                .unwrap();
+            writer.write_all(&content).unwrap();
+        }
+        assert!(changed);
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let _guard = CHUNK_SIZE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let default_bytes = SHEET_CHUNK_BYTES.load(Ordering::Relaxed);
+        SHEET_CHUNK_BYTES.store(0, Ordering::Relaxed);
+        let whole = load_from_xlsx_bytes(&bytes, "workbook", "en", "UTC").unwrap();
+        SHEET_CHUNK_BYTES.store(1, Ordering::Relaxed);
+        let chunked = load_from_xlsx_bytes(&bytes, "workbook", "en", "UTC").unwrap();
+        SHEET_CHUNK_BYTES.store(default_bytes, Ordering::Relaxed);
+        assert_eq!(chunked, whole);
+    }
 
     #[test]
     fn parse_reference_works() {
