@@ -306,11 +306,13 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
 
     let mut cell_styles = Vec::new();
     let mut style_names = HashMap::new();
+    // `<cellStyles>` is optional (ECMA-376 `CT_Stylesheet`: minOccurs="0"). Writers that define
+    // no named style leave it out, so take the first one only if it is there.
     let cell_style_nodes = style_sheet
         .children()
         .filter(|n| n.has_tag_name("cellStyles"))
-        .collect::<Vec<Node>>()[0];
-    for cell_style in cell_style_nodes.children() {
+        .collect::<Vec<Node>>();
+    for cell_style in cell_style_nodes.iter().take(1).flat_map(|n| n.children()) {
         let name = get_attribute(&cell_style, "name")?.to_string();
         let xf_id = get_number(cell_style, "xfId");
         let builtin_id = get_number(cell_style, "builtinId");
@@ -326,6 +328,11 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
             xf_id,
             builtin_id,
         })
+    }
+    if cell_styles.is_empty() {
+        // No named styles in the file: keep the single built-in one a new workbook starts with,
+        // pointing at the first `cellStyleXfs` record.
+        cell_styles.push(CellStyles::default());
     }
 
     let mut cell_xfs = Vec::new();
@@ -633,6 +640,21 @@ mod indexed_color_tests {
             zw.finish().unwrap();
         }
         zip::ZipArchive::new(Cursor::new(buf)).unwrap()
+    }
+
+    // A styles.xml without `<cellStyles>` (the element is optional) loads, and gets the one
+    // built-in named style instead of panicking.
+    #[test]
+    fn missing_cell_styles_gets_the_builtin_style() {
+        let without = styles_xml("").replace(
+            "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>",
+            "",
+        );
+        assert!(!without.contains("cellStyles"));
+        let mut archive = archive_of(&without);
+        let styles = load_styles(&mut archive, &Theme::default()).unwrap();
+        assert_eq!(styles.cell_styles, vec![CellStyles::default()]);
+        assert_eq!(styles.cell_xfs.len(), 1);
     }
 
     // With an `<indexedColors>` override, `indexed=` fills/fonts resolve to the FILE's palette.
