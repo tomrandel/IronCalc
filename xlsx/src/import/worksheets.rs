@@ -325,6 +325,43 @@ enum CellArrayKind {
     ArrayFormula(i32, i32),
 }
 
+/// Finds or adds strings in the workbook's shared-strings table while the sheets load.
+///
+/// Inline strings (`t="inlineStr"`) and formula string results (`t="str"`) are stored as shared
+/// strings, so each such cell has to find its text in the table or append it. Scanning the table
+/// for every cell made the load quadratic in the number of distinct texts (a sheet of a few
+/// hundred thousand inline-string cells took over a minute). This keeps a text -> index map
+/// instead. The map is built on first use, so workbooks with neither kind of cell pay nothing.
+pub(super) struct SharedStringIndex {
+    by_text: Option<HashMap<String, usize>>,
+}
+
+impl SharedStringIndex {
+    pub(super) fn new() -> Self {
+        SharedStringIndex { by_text: None }
+    }
+
+    /// The index of `text` in `shared_strings`, appending it when it is not there yet. Like the
+    /// scan it replaces, a text the table already holds more than once resolves to its first
+    /// entry. Every append to `shared_strings` during the load must go through here.
+    fn intern(&mut self, shared_strings: &mut Vec<String>, text: &str) -> usize {
+        let by_text = self.by_text.get_or_insert_with(|| {
+            let mut by_text = HashMap::with_capacity(shared_strings.len());
+            for (index, existing) in shared_strings.iter().enumerate() {
+                by_text.entry(existing.clone()).or_insert(index);
+            }
+            by_text
+        });
+        if let Some(&index) = by_text.get(text) {
+            return index;
+        }
+        let index = shared_strings.len();
+        shared_strings.push(text.to_string());
+        by_text.insert(text.to_string(), index);
+        index
+    }
+}
+
 // FIXME
 #[allow(clippy::too_many_arguments)]
 fn get_cell_from_excel(
@@ -336,6 +373,7 @@ fn get_cell_from_excel(
     sheet_name: &str,
     cell_ref: &str,
     shared_strings: &mut Vec<String>,
+    string_index: &mut SharedStringIndex,
     rich_text_inline: Option<String>,
     anchor_cell: Option<(i32, i32)>,
     array_kind: CellArrayKind,
@@ -414,12 +452,7 @@ fn get_cell_from_excel(
             },
             "str" => {
                 let s = decode_xlsx_escapes(cell_value.unwrap_or(""));
-                let si = if let Some(i) = shared_strings.iter().position(|r| r == &s) {
-                    i
-                } else {
-                    shared_strings.push(s.clone());
-                    shared_strings.len() - 1
-                } as i32;
+                let si = string_index.intern(shared_strings, &s) as i32;
 
                 if let Some(anchor) = anchor_cell {
                     Cell::SpillCell {
@@ -441,12 +474,7 @@ fn get_cell_from_excel(
             }
             "inlineStr" => {
                 let s = rich_text_inline.unwrap_or_default();
-                let si = if let Some(i) = shared_strings.iter().position(|r| r == &s) {
-                    i
-                } else {
-                    shared_strings.push(s.to_string());
-                    shared_strings.len() - 1
-                } as i32;
+                let si = string_index.intern(shared_strings, &s) as i32;
 
                 Cell::SharedString { si, s: cell_style }
             }
@@ -743,6 +771,7 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     worksheets: &[String],
     tables: &HashMap<String, Table>,
     shared_strings: &mut Vec<String>,
+    string_index: &mut SharedStringIndex,
     defined_names: Vec<DefinedNameS>,
     theme: &Theme,
     dxfs: &mut Vec<Dxf>,
@@ -1133,6 +1162,7 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
                 sheet_name,
                 cell_ref,
                 shared_strings,
+                string_index,
                 cell_rich_text,
                 anchor_cell,
                 array_kind,
@@ -1198,6 +1228,8 @@ pub(super) fn load_sheets<R: Read + std::io::Seek>(
     theme: &Theme,
     dxfs: &mut Vec<Dxf>,
 ) -> Result<(Vec<Worksheet>, u32), XlsxError> {
+    // One text -> index map for the whole workbook: every sheet interns into the same table.
+    let mut string_index = SharedStringIndex::new();
     // load comments and tables
     let mut comments = HashMap::new();
     for sheet in &workbook.worksheets {
@@ -1252,6 +1284,7 @@ pub(super) fn load_sheets<R: Read + std::io::Seek>(
                 worksheets,
                 tables,
                 shared_strings,
+                &mut string_index,
                 defined_names.clone(),
                 theme,
                 dxfs,
