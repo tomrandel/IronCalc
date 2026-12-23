@@ -542,3 +542,44 @@ fn input_dates() {
     model.evaluate();
     assert_eq!(model._get_text("A1"), "8/8/2028");
 }
+
+#[test]
+fn text_formatted_cells_keep_what_is_typed() {
+    let mut model = new_empty_model();
+    let mut style = model.get_style_for_cell(0, 1, 1).unwrap();
+    style.num_fmt = "@".to_string();
+    for row in 1..=6 {
+        model.set_cell_style(0, row, 1, &style).unwrap();
+    }
+    model.set_user_input(0, 1, 1, "0006".to_string()).unwrap();
+    model.set_user_input(0, 2, 1, "12345".to_string()).unwrap();
+    model.set_user_input(0, 3, 1, "true".to_string()).unwrap();
+    model.set_user_input(0, 4, 1, "#N/A".to_string()).unwrap();
+    model.set_user_input(0, 5, 1, "$5".to_string()).unwrap();
+    // A formula typed into a Text cell is still a formula.
+    model.set_user_input(0, 6, 1, "=1+2".to_string()).unwrap();
+    // The same digits in a General cell are still a number.
+    model.set_user_input(0, 1, 2, "0006".to_string()).unwrap();
+    model.evaluate();
+
+    for (cell, text) in [
+        ("Sheet1!A1", "0006"),
+        ("Sheet1!A2", "12345"),
+        ("Sheet1!A3", "true"),
+        ("Sheet1!A4", "#N/A"),
+        ("Sheet1!A5", "$5"),
+    ] {
+        assert_eq!(
+            model.get_cell_value_by_ref(cell),
+            Ok(CellValue::String(text.to_string())),
+            "{cell}"
+        );
+    }
+    // The cell stays a Text cell: "$5" did not turn it into a currency cell.
+    assert_eq!(model.get_style_for_cell(0, 5, 1).unwrap().num_fmt, "@");
+    assert!(model._has_formula("A6"));
+    assert_eq!(
+        model.get_cell_value_by_ref("Sheet1!B1"),
+        Ok(CellValue::Number(6.0))
+    );
+}

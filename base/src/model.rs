@@ -2415,6 +2415,13 @@ impl<'a> Model<'a> {
                     self.set_cell_style(sheet, row, column, &style)?;
                 }
             } else {
+                // A cell formatted as Text ("@") keeps what is typed as text, as Excel does: "0006"
+                // stays "0006" instead of becoming the number 6, and "true" or "#N/A" stay words.
+                if self.workbook.styles.get_style(new_style_index)?.num_fmt == "@" {
+                    self.set_cell_with_string(sheet, row, column, &value, new_style_index)?;
+                    return Ok(());
+                }
+
                 // The list of currencies is '$', '€' and the local currency
                 let mut currencies = vec!["$", "€"];
                 let currency = &self.locale.currency.symbol;
