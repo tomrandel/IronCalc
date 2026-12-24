@@ -735,35 +735,37 @@ fn get_sheet_view(ws: Node) -> SheetView {
         .filter(|n| n.has_tag_name("selection"))
         .collect::<Vec<Node>>();
 
-    if let Some(selection) = selections.last() {
-        let active_cell = match selection.attribute("activeCell").map(parse_cell_reference) {
-            Some(Ok(s)) => Some(s),
-            _ => None,
-        };
-        let sqref = match selection.attribute("sqref").map(parse_range) {
-            Some(Ok(s)) => Some(s),
-            _ => None,
-        };
+    // The `<selection>` element is optional: a sheet view without one still has its frozen panes,
+    // its grid lines switch and its tab selection. Only the selection itself falls back to A1.
+    let (selected_row, selected_column, row1, column1, row2, column2) = match selections.last() {
+        Some(selection) => {
+            let active_cell = match selection.attribute("activeCell").map(parse_cell_reference) {
+                Some(Ok(s)) => Some(s),
+                _ => None,
+            };
+            let sqref = match selection.attribute("sqref").map(parse_range) {
+                Some(Ok(s)) => Some(s),
+                _ => None,
+            };
 
-        let (selected_row, selected_column, row1, column1, row2, column2) =
             match (active_cell, sqref) {
                 (Some(cell), Some(range)) => (cell.0, cell.1, range.0, range.1, range.2, range.3),
                 (Some(cell), None) => (cell.0, cell.1, cell.0, cell.1, cell.0, cell.1),
                 (None, Some(range)) => (range.0, range.1, range.0, range.1, range.2, range.3),
                 _ => (1, 1, 1, 1, 1, 1),
-            };
-
-        SheetView {
-            frozen_rows,
-            frozen_columns,
-            selected_row,
-            selected_column,
-            is_selected,
-            show_grid_lines,
-            range: [row1, column1, row2, column2],
+            }
         }
-    } else {
-        SheetView::default()
+        None => (1, 1, 1, 1, 1, 1),
+    };
+
+    SheetView {
+        frozen_rows,
+        frozen_columns,
+        selected_row,
+        selected_column,
+        is_selected,
+        show_grid_lines,
+        range: [row1, column1, row2, column2],
     }
 }
 
@@ -1568,7 +1570,40 @@ mod tests {
 
     use super::{split_sheet_data, RowChunks, SHEET_CHUNK_BYTES};
     use crate::import::load_from_xlsx_bytes;
-    use crate::import::worksheets::parse_reference;
+    use crate::import::worksheets::{get_sheet_view, parse_reference};
+
+    const MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+    #[test]
+    fn frozen_panes_are_read_without_a_selection_element() {
+        // What a writer that never records a selection produces for a frozen header row.
+        let xml = format!(
+            r#"<worksheet xmlns="{MAIN_NS}"><sheetViews><sheetView showGridLines="0" tabSelected="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetData/></worksheet>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let view = get_sheet_view(doc.root_element());
+        assert_eq!(view.frozen_rows, 1);
+        assert_eq!(view.frozen_columns, 0);
+        assert!(view.is_selected);
+        assert!(!view.show_grid_lines);
+        // With nothing recorded, the selection is A1.
+        assert_eq!((view.selected_row, view.selected_column), (1, 1));
+        assert_eq!(view.range, [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn selection_is_still_read_next_to_frozen_panes() {
+        let xml = format!(
+            r#"<worksheet xmlns="{MAIN_NS}"><sheetViews><sheetView workbookViewId="0"><pane xSplit="3" ySplit="2" topLeftCell="D3" activePane="bottomRight" state="frozen"/><selection pane="bottomRight" activeCell="K16" sqref="K16:L17"/></sheetView></sheetViews><sheetData/></worksheet>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let view = get_sheet_view(doc.root_element());
+        assert_eq!((view.frozen_rows, view.frozen_columns), (2, 3));
+        assert_eq!((view.selected_row, view.selected_column), (16, 11));
+        assert_eq!(view.range, [16, 11, 17, 12]);
+        assert!(!view.is_selected);
+        assert!(view.show_grid_lines);
+    }
 
     /// The tests that set [`SHEET_CHUNK_BYTES`] take this, so that one does not change the size
     /// under the other. (Any size must load the same workbook, so other tests do not care.)
