@@ -175,6 +175,57 @@ pub(crate) enum CellOrRange {
     Range((u32, i32, i32, i32, i32)),
 }
 
+/// Finds a text in the workbook's shared strings, to give a cell that gets a text the index
+/// of an entry the table already has.
+///
+/// It holds, per text, the hash of the text and the place of the text in the table, and not
+/// the text again: a map keyed by the texts themselves was a second copy of every string of
+/// the workbook (about 13 MB for 150,000 texts).
+///
+/// Two different texts with one hash are told apart by looking at the table, and then only
+/// the later one is found. The earlier one gets a second entry the next time it is set, which
+/// a shared-string table allows.
+#[derive(Default)]
+pub(crate) struct SharedStringLookup {
+    /// Hash of a text -> the place in the table of the last entry with that hash.
+    place_by_hash: HashMap<u64, u32>,
+}
+
+impl SharedStringLookup {
+    /// The lookup for the table `strings`.
+    pub(crate) fn of(strings: &[String]) -> Self {
+        let mut lookup = SharedStringLookup {
+            place_by_hash: HashMap::with_capacity(strings.len()),
+        };
+        for (place, text) in strings.iter().enumerate() {
+            lookup.entered(text, place);
+        }
+        lookup
+    }
+
+    fn hash_of(text: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The place of `text` in `strings`, the table this lookup is kept for.
+    pub(crate) fn find(&self, strings: &[String], text: &str) -> Option<usize> {
+        let place = *self.place_by_hash.get(&Self::hash_of(text))? as usize;
+        if strings.get(place).map(String::as_str) == Some(text) {
+            Some(place)
+        } else {
+            None
+        }
+    }
+
+    /// Notes that `text` was entered in the table at `place`.
+    pub(crate) fn entered(&mut self, text: &str, place: usize) {
+        self.place_by_hash.insert(Self::hash_of(text), place as u32);
+    }
+}
+
 /// A dynamical IronCalc model.
 ///
 /// Its is composed of a `Workbook`. Everything else are dynamical quantities:
@@ -195,7 +246,7 @@ pub struct Model<'a> {
     /// A list of parsed defined names
     pub(crate) parsed_defined_names: HashMap<(Option<u32>, String), ParsedDefinedName>,
     /// An optimization to lookup strings faster
-    pub(crate) shared_strings: HashMap<String, usize>,
+    pub(crate) shared_strings: SharedStringLookup,
     /// An instance of the parser
     pub(crate) parser: Parser<'a>,
     /// The list of cells with formulas that are evaluated or being evaluated
@@ -1699,10 +1750,7 @@ impl<'a> Model<'a> {
             locale,
             language,
         );
-        let mut shared_strings = HashMap::new();
-        for (index, s) in workbook.shared_strings.iter().enumerate() {
-            shared_strings.insert(s.to_string(), index);
-        }
+        let shared_strings = SharedStringLookup::of(&workbook.shared_strings);
 
         let mut model = Model {
             workbook,
@@ -2661,19 +2709,22 @@ impl<'a> Model<'a> {
         value: &str,
         style: i32,
     ) -> Result<(), String> {
-        match self.shared_strings.get(value) {
+        match self
+            .shared_strings
+            .find(&self.workbook.shared_strings, value)
+        {
             Some(string_index) => {
                 self.workbook.worksheet_mut(sheet)?.set_cell_with_string(
                     row,
                     column,
-                    *string_index as i32,
+                    string_index as i32,
                     style,
                 )?;
             }
             None => {
                 let string_index = self.workbook.shared_strings.len();
                 self.workbook.shared_strings.push(value.to_string());
-                self.shared_strings.insert(value.to_string(), string_index);
+                self.shared_strings.entered(value, string_index);
                 self.workbook.worksheet_mut(sheet)?.set_cell_with_string(
                     row,
                     column,
@@ -3914,6 +3965,34 @@ mod tests {
     #![allow(clippy::expect_used)]
     use super::CellReferenceIndex as CellReference;
     use crate::{test::util::new_empty_model, types::Cell};
+
+    #[test]
+    fn a_text_set_twice_shares_one_string_of_the_table() {
+        let mut model = new_empty_model();
+        model._set("A1", "soap");
+        model._set("A2", "שלום");
+        model._set("A3", "soap");
+        model._set("A4", "Soap");
+        assert_eq!(model.workbook.shared_strings, vec!["soap", "שלום", "Soap"]);
+        let string_of = |row: i32| match model.workbook.worksheets[0].cell(row, 1) {
+            Some(Cell::SharedString { si, .. }) => *si,
+            other => panic!("row {row} holds {other:?}"),
+        };
+        assert_eq!(
+            [string_of(1), string_of(2), string_of(3), string_of(4)],
+            [0, 1, 0, 2]
+        );
+
+        // The lookup of a loaded workbook finds what the table has, and nothing else. Of a text
+        // the table has twice, it finds the later entry.
+        let table = vec!["a".to_string(), "b".to_string(), "a".to_string()];
+        let lookup = super::SharedStringLookup::of(&table);
+        assert_eq!(lookup.find(&table, "a"), Some(2));
+        assert_eq!(lookup.find(&table, "b"), Some(1));
+        assert_eq!(lookup.find(&table, "c"), None);
+        // An entry for a table that does not hold the text there is not believed.
+        assert_eq!(lookup.find(&table[..1], "b"), None);
+    }
 
     #[test]
     fn test_cell_reference_to_string() {

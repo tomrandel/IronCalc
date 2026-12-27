@@ -18,7 +18,7 @@ use crate::{
     },
     language::{get_default_language, get_language},
     locale::{get_default_locale, get_locale},
-    model::{get_milliseconds_since_epoch, Model, ParsedDefinedName},
+    model::{get_milliseconds_since_epoch, Model, ParsedDefinedName, SharedStringLookup},
     types::{
         DefinedName, Metadata, SheetState, Workbook, WorkbookSettings, WorkbookView, Worksheet,
         WorksheetView,
@@ -679,7 +679,7 @@ impl<'a> Model<'a> {
 
         let mut model = Model {
             workbook,
-            shared_strings: HashMap::new(),
+            shared_strings: SharedStringLookup::default(),
             parsed_formulas,
             parsed_defined_names: HashMap::new(),
             parser,
