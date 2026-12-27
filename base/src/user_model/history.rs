@@ -4,13 +4,15 @@ use bitcode::{Decode, Encode};
 
 use crate::{
     cf_types::CfRule,
-    types::{Cell, Col, Color, Row, SheetState, Style, StyleIncludes, Theme, Worksheet},
+    types::{
+        Cell, Col, Color, Row, RowCells, SheetState, Style, StyleIncludes, Theme, Worksheet,
+    },
 };
 
 #[derive(Clone, Encode, Decode)]
 pub(crate) struct RowData {
     pub(crate) row: Option<Row>,
-    pub(crate) data: HashMap<i32, Cell>,
+    pub(crate) data: RowCells,
 }
 
 #[derive(Clone, Encode, Decode)]

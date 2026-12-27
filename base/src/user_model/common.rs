@@ -15,7 +15,7 @@ use crate::{
     model::{FmtSettings, Model},
     types::{
         Alignment, ArrayKind, BorderItem, Cell, CellType, Col, Color, HorizontalAlignment,
-        MergeCell, SheetProperties, SheetState, Style, Theme, VerticalAlignment,
+        MergeCell, RowCells, SheetProperties, SheetState, Style, Theme, VerticalAlignment,
     },
 };
 
@@ -1198,7 +1198,7 @@ impl<'a> UserModel<'a> {
                         (*k, cell)
                     })
                     .collect(),
-                None => HashMap::new(),
+                None => RowCells::new(),
             };
             old_data.push(RowData {
                 row: row_data,

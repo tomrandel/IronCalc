@@ -6,8 +6,6 @@ use crate::expressions::utils::{
 use crate::model::CellStructure;
 use crate::{expressions::token::Error, types::*};
 
-use std::collections::HashMap;
-
 /// Converts a [`MergeCell`] to its normalized A1 range string, e.g. `"B2:D4"`.
 ///
 /// Returns `None` only if the anchor or bottom-right corner falls outside the
@@ -110,7 +108,7 @@ impl Worksheet {
                 }
             },
             None => {
-                let mut column_data = HashMap::new();
+                let mut column_data = RowCells::new();
                 column_data.insert(column, new_cell);
                 self.sheet_data.insert(row, column_data);
             }

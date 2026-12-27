@@ -18,8 +18,8 @@ use ironcalc_base::{
         utils::{column_to_number, parse_reference_a1},
     },
     types::{
-        ArrayKind, Cell, Col, Color, Comment, DefinedName, Dxf, FormulaValue, Row, SheetData,
-        SheetState, SpillValue, Table, Theme, Worksheet, WorksheetView,
+        ArrayKind, Cell, Col, Color, Comment, DefinedName, Dxf, FormulaValue, Row, RowCells,
+        SheetData, SheetState, SpillValue, Table, Theme, Worksheet, WorksheetView,
     },
 };
 use roxmltree::Node;
@@ -1132,7 +1132,7 @@ fn parse_sheet(
             // Unused attributes:
             // * thickBot, thickTop, ph, collapsed, outlineLevel
 
-            let mut data_row = HashMap::new();
+            let mut data_row = RowCells::new();
 
             // 18.3.1.4 c (Cell)
             // Child Elements:

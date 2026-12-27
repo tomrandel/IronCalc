@@ -203,7 +203,203 @@ pub struct Worksheet {
 
 /// Internal representation of Excel's sheet_data
 /// It is row first and because of this all of our API's should be row first
-pub type SheetData = HashMap<i32, HashMap<i32, Cell>>;
+pub type SheetData = HashMap<i32, RowCells>;
+
+/// The cells of one row, by column number.
+///
+/// A list kept sorted by column, with the methods of the `HashMap<i32, Cell>` it stands in for.
+/// A hash map per row costs a table of spare buckets for every row of the sheet: for a sheet of
+/// 69,000 rows of seven cells that was about 75 MB, against 45 MB for the cells themselves. A row
+/// is short and is mostly filled from left to right, so a sorted list finds a cell as fast, takes
+/// only the room of its cells, and hands them out in column order.
+#[derive(Encode, Decode, Debug, PartialEq, Clone, Default)]
+pub struct RowCells {
+    /// Sorted by column, each column at most once.
+    cells: Vec<(i32, Cell)>,
+}
+
+impl RowCells {
+    /// A row without cells.
+    pub fn new() -> Self {
+        RowCells { cells: Vec::new() }
+    }
+
+    /// A row without cells, with room for `capacity` of them.
+    pub fn with_capacity(capacity: usize) -> Self {
+        RowCells {
+            cells: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Where the cell of `column` is (`Ok`), or where it would have to go (`Err`).
+    fn position(&self, column: i32) -> Result<usize, usize> {
+        match self.cells.last() {
+            None => Err(0),
+            // the usual case when a row is filled from left to right
+            Some((last, _)) if *last < column => Err(self.cells.len()),
+            Some(_) => self.cells.binary_search_by_key(&column, |(c, _)| *c),
+        }
+    }
+
+    pub fn get(&self, column: &i32) -> Option<&Cell> {
+        let at = self.position(*column).ok()?;
+        Some(&self.cells[at].1)
+    }
+
+    pub fn get_mut(&mut self, column: &i32) -> Option<&mut Cell> {
+        let at = self.position(*column).ok()?;
+        Some(&mut self.cells[at].1)
+    }
+
+    pub fn contains_key(&self, column: &i32) -> bool {
+        self.position(*column).is_ok()
+    }
+
+    /// Puts `cell` in `column` and returns the cell that was there.
+    pub fn insert(&mut self, column: i32, cell: Cell) -> Option<Cell> {
+        match self.position(column) {
+            Ok(at) => Some(std::mem::replace(&mut self.cells[at].1, cell)),
+            Err(at) => {
+                self.cells.insert(at, (column, cell));
+                None
+            }
+        }
+    }
+
+    /// Takes the cell of `column` out of the row.
+    pub fn remove(&mut self, column: &i32) -> Option<Cell> {
+        let at = self.position(*column).ok()?;
+        Some(self.cells.remove(at).1)
+    }
+
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.cells.clear();
+    }
+
+    /// Gives back the room the row holds beyond its cells.
+    pub fn shrink_to_fit(&mut self) {
+        self.cells.shrink_to_fit();
+    }
+
+    /// Keeps the cells for which `keep` says so.
+    pub fn retain(&mut self, mut keep: impl FnMut(&i32, &mut Cell) -> bool) {
+        self.cells.retain_mut(|(column, cell)| keep(column, cell));
+    }
+
+    /// The cells with their columns, in column order.
+    pub fn iter(&self) -> RowCellsIter<'_> {
+        RowCellsIter {
+            cells: self.cells.iter(),
+        }
+    }
+
+    /// The cells with their columns, in column order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&i32, &mut Cell)> {
+        self.cells.iter_mut().map(|(column, cell)| (&*column, cell))
+    }
+
+    /// The columns that have a cell, in order.
+    pub fn keys(&self) -> impl Iterator<Item = &i32> {
+        self.cells.iter().map(|(column, _)| column)
+    }
+
+    /// The cells, in column order.
+    pub fn values(&self) -> impl Iterator<Item = &Cell> {
+        self.cells.iter().map(|(_, cell)| cell)
+    }
+
+    /// The cells, in column order.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Cell> {
+        self.cells.iter_mut().map(|(_, cell)| cell)
+    }
+}
+
+/// The cells of a [`RowCells`] with their columns, in column order.
+#[derive(Debug, Clone)]
+pub struct RowCellsIter<'a> {
+    cells: std::slice::Iter<'a, (i32, Cell)>,
+}
+
+impl<'a> Iterator for RowCellsIter<'a> {
+    type Item = (&'a i32, &'a Cell);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.cells.next().map(|(column, cell)| (column, cell))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.cells.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for RowCellsIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.cells.next_back().map(|(column, cell)| (column, cell))
+    }
+}
+
+impl ExactSizeIterator for RowCellsIter<'_> {}
+
+impl<'a> IntoIterator for &'a RowCells {
+    type Item = (&'a i32, &'a Cell);
+    type IntoIter = RowCellsIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl IntoIterator for RowCells {
+    type Item = (i32, Cell);
+    type IntoIter = std::vec::IntoIter<(i32, Cell)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.cells.into_iter()
+    }
+}
+
+impl std::ops::Index<&i32> for RowCells {
+    type Output = Cell;
+
+    /// The cell of `column`. Panics when the row has none, as a map does.
+    #[allow(clippy::expect_used)]
+    fn index(&self, column: &i32) -> &Cell {
+        self.get(column).expect("no cell in this column of the row")
+    }
+}
+
+impl FromIterator<(i32, Cell)> for RowCells {
+    /// As a map built by inserting one by one: when a column comes more than once, its last
+    /// cell stays.
+    fn from_iter<I: IntoIterator<Item = (i32, Cell)>>(iter: I) -> Self {
+        let mut cells: Vec<(i32, Cell)> = iter.into_iter().collect();
+        if !cells.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            // The sort keeps cells of one column in the order given; `dedup_by_key` keeps the
+            // first of a run, so the list is turned around for it to keep the last.
+            cells.sort_by_key(|(column, _)| *column);
+            cells.reverse();
+            cells.dedup_by_key(|(column, _)| *column);
+            cells.reverse();
+        }
+        RowCells { cells }
+    }
+}
+
+impl Extend<(i32, Cell)> for RowCells {
+    fn extend<I: IntoIterator<Item = (i32, Cell)>>(&mut self, iter: I) {
+        for (column, cell) in iter {
+            self.insert(column, cell);
+        }
+    }
+}
 
 // ECMA-376-1:2016 section 18.3.1.73
 #[derive(Encode, Decode, Debug, PartialEq, Clone)]
@@ -914,5 +1110,77 @@ mod test {
         assert!(!is_valid_hex_color("#ffffff "));
         assert!(!is_valid_hex_color("#fff")); // CSS shorthand
         assert!(!is_valid_hex_color("#ffffff00")); // with alpha channel
+    }
+}
+
+#[cfg(test)]
+mod row_cells_tests {
+    use super::{Cell, RowCells};
+
+    fn number(v: f64) -> Cell {
+        Cell::NumberCell { v, s: 0 }
+    }
+
+    #[test]
+    fn row_cells_are_a_map_kept_in_column_order() {
+        let mut row = RowCells::new();
+        assert!(row.is_empty());
+        assert_eq!(row.insert(5, number(5.0)), None);
+        assert_eq!(row.insert(2, number(2.0)), None);
+        assert_eq!(row.insert(9, number(9.0)), None);
+        // a second cell for a column takes the place of the first, which is handed back
+        assert_eq!(row.insert(5, number(55.0)), Some(number(5.0)));
+        assert_eq!(row.len(), 3);
+        assert_eq!(row.keys().copied().collect::<Vec<_>>(), vec![2, 5, 9]);
+        assert_eq!(row.get(&5), Some(&number(55.0)));
+        assert_eq!(row.get(&3), None);
+        assert!(row.contains_key(&9));
+        assert!(!row.contains_key(&10));
+        assert_eq!(row[&2], number(2.0));
+        if let Some(cell) = row.get_mut(&9) {
+            *cell = number(99.0);
+        }
+        assert_eq!(
+            row.values().cloned().collect::<Vec<_>>(),
+            vec![number(2.0), number(55.0), number(99.0)]
+        );
+        for (column, cell) in row.iter_mut() {
+            if *column == 2 {
+                *cell = number(22.0);
+            }
+        }
+        assert_eq!(row.remove(&2), Some(number(22.0)));
+        assert_eq!(row.remove(&2), None);
+        row.retain(|column, _| *column != 9);
+        assert_eq!(row.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![5]);
+
+        // Collected from any order; the last cell given for a column stays.
+        let collected: RowCells = vec![
+            (7, number(1.0)),
+            (3, number(2.0)),
+            (7, number(3.0)),
+            (1, number(4.0)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            collected.into_iter().collect::<Vec<_>>(),
+            vec![(1, number(4.0)), (3, number(2.0)), (7, number(3.0))]
+        );
+        let mut filled = RowCells::new();
+        filled.extend(vec![
+            (1, number(4.0)),
+            (7, number(1.0)),
+            (3, number(2.0)),
+            (7, number(3.0)),
+        ]);
+        let pairs: Vec<(i32, Cell)> = (&filled)
+            .into_iter()
+            .map(|(column, cell)| (*column, cell.clone()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![(1, number(4.0)), (3, number(2.0)), (7, number(3.0))]
+        );
     }
 }
