@@ -145,7 +145,7 @@ fn load_columns(ws: Node) -> Result<Vec<Col>, XlsxError> {
         .filter(|n| n.has_tag_name("cols"))
         .collect::<Vec<Node>>();
     if columns.len() == 1 {
-        for col in columns[0].children() {
+        for col in columns[0].children().filter(|n| n.is_element()) {
             let min = get_attribute(&col, "min")?;
             let min = min.parse::<i32>()?;
             let max = get_attribute(&col, "max")?;
@@ -181,7 +181,7 @@ fn load_merge_cells(ws: Node) -> Result<Vec<String>, XlsxError> {
         .filter(|n| n.has_tag_name("mergeCells"))
         .collect::<Vec<Node>>();
     if merge_cells_nodes.len() == 1 {
-        for merge_cell in merge_cells_nodes[0].children() {
+        for merge_cell in merge_cells_nodes[0].children().filter(|n| n.is_element()) {
             let reference = get_attribute(&merge_cell, "ref")?.to_string();
             merge_cells.push(reference);
         }
@@ -228,7 +228,7 @@ fn load_comments<R: Read + std::io::Seek>(
         .filter(|n| n.has_tag_name("commentList"))
         .collect::<Vec<Node>>();
     if comment_list.len() == 1 {
-        for comment in comment_list[0].children() {
+        for comment in comment_list[0].children().filter(|n| n.is_element()) {
             let text = comment
                 .descendants()
                 .filter(|n| n.has_tag_name("t"))
@@ -1138,7 +1138,7 @@ impl<'a> RowReader<'a> {
 
         let default_row_height = 14.5;
 
-        for row in rows_parent.children() {
+        for row in rows_parent.children().filter(|n| n.is_element()) {
             // This is the row number 1-indexed
             let mut row_index = match get_attribute(&row, "r") {
                 Ok(s) => Some(s.parse::<i32>()?),
@@ -1201,7 +1201,7 @@ impl<'a> RowReader<'a> {
             // cm: cell metadata (used for dynamic arrays)
             // vm: value metadata (used for #SPILL! and #CALC! errors)
             // ph: Show Phonetic, unused
-            for cell in row.children() {
+            for cell in row.children().filter(|n| n.is_element()) {
                 let cell_ref = get_attribute(&cell, "r")?;
                 let (r_index, column_index) = parse_cell_reference(cell_ref).map_err(XlsxError::Xml)?;
                 // Update the row_index if it was not set before
@@ -2002,6 +2002,15 @@ mod tests {
 
     /// `original` with the XML of its first sheet part put through `change`.
     fn with_sheet1(original: &[u8], change: impl Fn(String) -> String) -> Vec<u8> {
+        with_parts(original, |name| name == "xl/worksheets/sheet1.xml", change)
+    }
+
+    /// `original` with the XML of every part whose name `chosen` picks put through `change`.
+    fn with_parts(
+        original: &[u8],
+        chosen: impl Fn(&str) -> bool,
+        change: impl Fn(String) -> String,
+    ) -> Vec<u8> {
         use std::io::{Cursor, Read, Write};
 
         let mut archive = zip::ZipArchive::new(Cursor::new(original)).unwrap();
@@ -2018,7 +2027,7 @@ mod tests {
             }
             let mut content = Vec::new();
             file.read_to_end(&mut content).unwrap();
-            if name == "xl/worksheets/sheet1.xml" {
+            if chosen(&name) {
                 content = change(String::from_utf8(content).unwrap()).into_bytes();
                 changed = true;
             }
@@ -2126,6 +2135,60 @@ mod tests {
 
         SHEET_CHUNK_BYTES.store(default_bytes, Ordering::Relaxed);
         SHEET_ROW_THREADS.store(0, Ordering::Relaxed);
+    }
+
+    /// A workbook written with a line break and indentation in front of every element (as XML
+    /// libraries do when asked for readable output) loads to what the same workbook written
+    /// without them loads to. The white space is a text node among the children of `cols`,
+    /// `sheetData`, `row`, `fonts`, `cellXfs` and so on, and has no attributes to read.
+    #[test]
+    fn white_space_between_elements_changes_nothing() {
+        // White space in front of every start tag. None goes in front of an end tag, so the
+        // text of an empty `<t></t>` or `<v></v>` stays empty.
+        fn indented(xml: &str) -> String {
+            let mut out = String::with_capacity(xml.len() + xml.len() / 4);
+            let mut chars = xml.chars().peekable();
+            let mut previous = ' ';
+            while let Some(c) = chars.next() {
+                if c == '<' && previous == '>' && chars.peek().is_some_and(|next| *next != '/') {
+                    out.push_str("\r\n    ");
+                }
+                out.push(c);
+                previous = c;
+            }
+            out
+        }
+        let in_sheets_and_styles =
+            |name: &str| name.starts_with("xl/worksheets/sheet") || name == "xl/styles.xml";
+
+        let mut compared = 0;
+        for entry in std::fs::read_dir("tests").unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("xlsx") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let Ok(plain) = load_from_xlsx_bytes(&bytes, "workbook", "en", "UTC") else {
+                continue;
+            };
+            // The runs of an inline rich text are the one place in a sheet where white space
+            // between elements could be taken for content: a workbook with one is left out.
+            let rich_inline_text = std::cell::Cell::new(false);
+            let spaced = with_parts(&bytes, in_sheets_and_styles, |xml| {
+                if xml.contains("<is><r>") {
+                    rich_inline_text.set(true);
+                }
+                indented(&xml)
+            });
+            if rich_inline_text.get() {
+                continue;
+            }
+            let loaded = load_from_xlsx_bytes(&spaced, "workbook", "en", "UTC")
+                .map_err(|e| format!("{}: {e}", path.display()));
+            assert_eq!(loaded, Ok(plain), "{}", path.display());
+            compared += 1;
+        }
+        assert!(compared > 5, "the test workbooks were not found");
     }
 
     /// A cut in the wrong place (here: at a `</row>` inside a comment) leaves a run of rows that

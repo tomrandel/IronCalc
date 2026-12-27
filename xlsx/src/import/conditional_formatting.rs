@@ -458,7 +458,7 @@ pub(super) fn load_conditional_formatting(
                     }
                     let mut cfvo_list: Vec<Cfvo> = Vec::new();
                     let mut color_list: Vec<Color> = Vec::new();
-                    for child in cs_nodes[0].children() {
+                    for child in cs_nodes[0].children().filter(|n| n.is_element()) {
                         match child.tag_name().name() {
                             "cfvo" => cfvo_list.push(parse_cfvo(child)?),
                             "color" => {
@@ -559,7 +559,7 @@ pub(super) fn load_conditional_formatting(
                     let show_value = db.attribute("showValue") != Some("0");
                     let mut simple_cfvos: Vec<Cfvo> = Vec::new();
                     let mut positive_color = Color::None;
-                    for child in db.children() {
+                    for child in db.children().filter(|n| n.is_element()) {
                         match child.tag_name().name() {
                             "cfvo" => simple_cfvos.push(parse_cfvo(child)?),
                             "color" => {

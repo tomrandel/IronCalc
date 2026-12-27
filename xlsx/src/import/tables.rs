@@ -110,7 +110,7 @@ pub(crate) fn load_table<R: Read + std::io::Seek>(
         .collect::<Vec<Node>>();
 
     let has_filters = if let Some(filter) = auto_filter.first() {
-        filter.children().count() > 0
+        filter.children().any(|n| n.is_element())
     } else {
         false
     };

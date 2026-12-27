@@ -109,7 +109,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .filter(|n| n.has_tag_name("numFmts"))
         .collect::<Vec<Node>>();
     if num_fmts_nodes.len() == 1 {
-        for num_fmt in num_fmts_nodes[0].children() {
+        for num_fmt in num_fmts_nodes[0].children().filter(|n| n.is_element()) {
             let num_fmt_id = get_number(num_fmt, "numFmtId");
             let format_code = num_fmt.attribute("formatCode").unwrap_or("").to_string();
             num_fmts.push(NumFmt {
@@ -124,7 +124,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .children()
         .filter(|n| n.has_tag_name("fonts"))
         .collect::<Vec<Node>>()[0];
-    for font in font_nodes.children() {
+    for font in font_nodes.children().filter(|n| n.is_element()) {
         let mut sz = 11;
         let mut name = "Inter".to_string();
         // NOTE: In Excel you can have simple underline or double underline
@@ -141,7 +141,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         let mut color: Color = Color::None;
         let mut family = 2;
         let mut scheme = FontScheme::default();
-        for feature in font.children() {
+        for feature in font.children().filter(|n| n.is_element()) {
             match feature.tag_name().name() {
                 "sz" => {
                     sz = feature
@@ -210,7 +210,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .children()
         .filter(|n| n.has_tag_name("fills"))
         .collect::<Vec<Node>>()[0];
-    for fill in fill_nodes.children() {
+    for fill in fill_nodes.children().filter(|n| n.is_element()) {
         let pattern_fill = fill
             .children()
             .filter(|n| n.has_tag_name("patternFill"))
@@ -225,7 +225,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
 
         let mut fg_color = Color::None;
         let mut bg_color = Color::None;
-        for feature in pattern_fill.children() {
+        for feature in pattern_fill.children().filter(|n| n.is_element()) {
             match feature.tag_name().name() {
                 "fgColor" => {
                     fg_color = get_color_indexed(feature, theme, indexed)?;
@@ -254,7 +254,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .children()
         .filter(|n| n.has_tag_name("borders"))
         .collect::<Vec<Node>>()[0];
-    for border in border_nodes.children() {
+    for border in border_nodes.children().filter(|n| n.is_element()) {
         let diagonal_up = get_bool_false(border, "diagonal_up");
         let diagonal_down = get_bool_false(border, "diagonal_down");
         let left = get_border(border, "left", theme, indexed)?;
@@ -278,7 +278,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .children()
         .filter(|n| n.has_tag_name("cellStyleXfs"))
         .collect::<Vec<Node>>()[0];
-    for xfs in cell_style_xfs_nodes.children() {
+    for xfs in cell_style_xfs_nodes.children().filter(|n| n.is_element()) {
         let num_fmt_id = get_number(xfs, "numFmtId");
         let font_id = get_number(xfs, "fontId");
         let fill_id = get_number(xfs, "fillId");
@@ -312,7 +312,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .children()
         .filter(|n| n.has_tag_name("cellStyles"))
         .collect::<Vec<Node>>();
-    for cell_style in cell_style_nodes.iter().take(1).flat_map(|n| n.children()) {
+    for cell_style in cell_style_nodes.iter().take(1).flat_map(|n| n.children()).filter(|n| n.is_element()) {
         let name = get_attribute(&cell_style, "name")?.to_string();
         let xf_id = get_number(cell_style, "xfId");
         let builtin_id = get_number(cell_style, "builtinId");
@@ -340,7 +340,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .children()
         .filter(|n| n.has_tag_name("cellXfs"))
         .collect::<Vec<Node>>()[0];
-    for xfs in cell_xfs_nodes.children() {
+    for xfs in cell_xfs_nodes.children().filter(|n| n.is_element()) {
         // `xfId` is optional on a cellXfs <xf> (it references cellStyleXfs;
         // many Excel/LibreOffice files omit it). Default to 0 when absent.
         let xf_id = xfs
@@ -449,7 +449,7 @@ fn load_dxfs(
     if dxfs_nodes.is_empty() {
         return Ok(dxfs);
     }
-    for dxf_node in dxfs_nodes[0].children() {
+    for dxf_node in dxfs_nodes[0].children().filter(|n| n.is_element()) {
         if !dxf_node.is_element() {
             continue;
         }
@@ -472,11 +472,11 @@ pub(super) fn parse_dxf(
     let mut num_fmt = None;
     let mut alignment = None;
 
-    for child in dxf_node.children() {
+    for child in dxf_node.children().filter(|n| n.is_element()) {
         match child.tag_name().name() {
             "font" => {
                 let mut f = DxfFont::default();
-                for feat in child.children() {
+                for feat in child.children().filter(|n| n.is_element()) {
                     match feat.tag_name().name() {
                         "color" => {
                             f.color = get_color_indexed(feat, theme, indexed)?;
@@ -515,7 +515,7 @@ pub(super) fn parse_dxf(
                     let pf = pattern_fill_nodes[0];
                     let mut fg_color = Color::None;
                     let mut bg_color = Color::None;
-                    for feat in pf.children() {
+                    for feat in pf.children().filter(|n| n.is_element()) {
                         match feat.tag_name().name() {
                             "fgColor" => fg_color = get_color_indexed(feat, theme, indexed)?,
                             "bgColor" => bg_color = get_color_indexed(feat, theme, indexed)?,
