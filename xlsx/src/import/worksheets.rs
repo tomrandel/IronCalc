@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     io::Read,
     num::ParseIntError,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use ironcalc_base::{
@@ -339,31 +339,74 @@ enum CellArrayKind {
 /// instead. The map is built on first use, so workbooks with neither kind of cell pay nothing.
 pub(super) struct SharedStringIndex {
     by_text: Option<HashMap<String, usize>>,
+    /// Added to every index handed out: `0` for the table of the workbook. See
+    /// [`SharedStringIndex::counting_from`].
+    first_index: usize,
+    /// The highest index by which a cell of the file named a shared string itself (`t="s"`).
+    highest_named: Option<i64>,
 }
 
 impl SharedStringIndex {
     pub(super) fn new() -> Self {
-        SharedStringIndex { by_text: None }
+        SharedStringIndex {
+            by_text: None,
+            first_index: 0,
+            highest_named: None,
+        }
+    }
+
+    /// An index for a table kept on the side, whose strings will later be entered in the
+    /// workbook's table: the first of them is handed out as `first_index`, the next as
+    /// `first_index + 1`, and so on, so that they can be told from the indices of strings the
+    /// workbook's table already has (see `read_rows_on_threads`).
+    fn counting_from(first_index: usize) -> Self {
+        SharedStringIndex {
+            by_text: None,
+            first_index,
+            highest_named: None,
+        }
     }
 
     /// The index of `text` in `shared_strings`, appending it when it is not there yet. Like the
     /// scan it replaces, a text the table already holds more than once resolves to its first
     /// entry. Every append to `shared_strings` during the load must go through here.
     fn intern(&mut self, shared_strings: &mut Vec<String>, text: &str) -> usize {
-        let by_text = self.by_text.get_or_insert_with(|| {
+        if let Some(&index) = self.by_text(shared_strings).get(text) {
+            return self.first_index + index;
+        }
+        self.intern_owned(shared_strings, text.to_string())
+    }
+
+    /// [`SharedStringIndex::intern`] for a text that can be given away.
+    fn intern_owned(&mut self, shared_strings: &mut Vec<String>, text: String) -> usize {
+        let first_index = self.first_index;
+        let by_text = self.by_text(shared_strings);
+        if let Some(&index) = by_text.get(text.as_str()) {
+            return first_index + index;
+        }
+        let index = shared_strings.len();
+        by_text.insert(text.clone(), index);
+        shared_strings.push(text);
+        first_index + index
+    }
+
+    /// The text -> place map of `shared_strings`, built on first use.
+    fn by_text(&mut self, shared_strings: &[String]) -> &mut HashMap<String, usize> {
+        self.by_text.get_or_insert_with(|| {
             let mut by_text = HashMap::with_capacity(shared_strings.len());
             for (index, existing) in shared_strings.iter().enumerate() {
                 by_text.entry(existing.clone()).or_insert(index);
             }
             by_text
-        });
-        if let Some(&index) = by_text.get(text) {
-            return index;
+        })
+    }
+
+    /// Notes that a cell of the file named the shared string `index` itself.
+    fn named_by_a_cell(&mut self, index: i32) {
+        let index = i64::from(index);
+        if self.highest_named.is_none_or(|highest| index > highest) {
+            self.highest_named = Some(index);
         }
-        let index = shared_strings.len();
-        shared_strings.push(text.to_string());
-        by_text.insert(text.to_string(), index);
-        index
     }
 
     /// Drops the map, to be built again from the table on the next use. For when strings were
@@ -457,10 +500,11 @@ fn get_cell_from_excel(
                     }
                 }
             }
-            "s" => Cell::SharedString {
-                si: cell_value.unwrap_or("0").parse::<i32>().unwrap_or(0),
-                s: cell_style,
-            },
+            "s" => {
+                let si = cell_value.unwrap_or("0").parse::<i32>().unwrap_or(0);
+                string_index.named_by_a_cell(si);
+                Cell::SharedString { si, s: cell_style }
+            }
             "str" => {
                 let s = decode_xlsx_escapes(cell_value.unwrap_or(""));
                 let si = string_index.intern(shared_strings, &s) as i32;
@@ -945,8 +989,12 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     theme: &Theme,
     dxfs: &mut Vec<Dxf>,
 ) -> Result<(Worksheet, bool), XlsxError> {
-    let mut text = String::new();
-    archive.by_name(path)?.read_to_string(&mut text)?;
+    let mut part = archive.by_name(path)?;
+    // Room for the whole part at once (it says how big it is), not found by doubling. The size
+    // is the file's word, so it is only believed up to a point.
+    let mut text = String::with_capacity(part.size().min(1 << 30) as usize);
+    part.read_to_string(&mut text)?;
+    drop(part);
 
     let chunk_bytes = SHEET_CHUNK_BYTES.load(Ordering::Relaxed);
     if chunk_bytes != 0 {
@@ -991,99 +1039,105 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     )
 }
 
-/// Builds the worksheet from the XML of its part.
-///
-/// `text` is the whole part and `rows_text` is `None`; or `text` is the part with the content
-/// of `<sheetData>` cut out, and `rows_text` is that content, to be read in runs of rows of
-/// about `chunk_bytes` (see [`load_sheet`]).
-#[allow(clippy::too_many_arguments)]
-fn parse_sheet(
-    text: &str,
-    rows_text: Option<&str>,
-    chunk_bytes: usize,
-    settings: &SheetSettings,
-    worksheets: &[String],
-    tables: &HashMap<String, Table>,
-    shared_strings: &mut Vec<String>,
-    string_index: &mut SharedStringIndex,
-    defined_names: &[DefinedNameS],
-    theme: &Theme,
-    dxfs: &mut Vec<Dxf>,
-) -> Result<(Worksheet, bool), XlsxError> {
-    let sheet_name = &settings.name;
-    let sheet_id = settings.id;
-    let state = &settings.state;
+/// How many threads read the rows of a sheet (see [`read_rows_on_threads`]). `0`, the default,
+/// uses the processors of the machine for a sheet with enough rows to be worth it and one
+/// thread otherwise; `1` never uses more than the calling thread; a larger number is used as
+/// given, whatever the size of the sheet.
+static SHEET_ROW_THREADS: AtomicUsize = AtomicUsize::new(0);
 
-    let doc = roxmltree::Document::parse(text)?;
-    let ws = doc
-        .root()
-        .first_child()
-        .ok_or_else(|| XlsxError::Xml("Corrupt XML structure".to_string()))?;
-    let mut shared_formulas = Vec::new();
+#[cfg(test)]
+thread_local! {
+    /// How many sheets this thread has had read on more than one thread, for the tests.
+    static SHEETS_READ_ON_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-    let dimension = load_dimension(ws);
+/// With [`SHEET_ROW_THREADS`] at `0`: the size of a sheet's rows, in bytes of XML, from which
+/// they are read on more than one thread. Below it, starting the threads costs more than they
+/// save.
+const ROW_THREADS_MIN_BYTES: usize = 1024 * 1024;
 
-    let sheet_view = get_sheet_view(ws);
+/// With [`SHEET_ROW_THREADS`] at `0`: the most threads used, however many processors there are.
+const ROW_THREADS_MAX: usize = 8;
 
-    let cols = load_columns(ws)?;
-    let color = load_sheet_color(ws, theme)?;
-
-    // sheetData
-    // <row r="1" spans="1:15" x14ac:dyDescent="0.35">
-    //     <c r="A1" t="s">
-    //         <v>0</v>
-    //     </c>
-    //     <c r="D1">
-    //         <f>C1+1</f>
-    //     </c>
-    // </row>
-
-    // holds the row heights
-    let mut rows = Vec::new();
-    let mut sheet_data = SheetData::new();
-    let sheet_data_nodes = ws
-        .children()
-        .filter(|n| n.has_tag_name("sheetData"))
-        .collect::<Vec<Node>>()[0];
-
-    let default_row_height = 14.5;
-
-    // Map from the formula index in Excel to the index in IronCalc
-    let mut index_map = HashMap::new();
-
-    // Cells part of an array formula
-    let mut array_cell = HashMap::new();
-
-    // Where the rows come from. With `rows_text` the part's `<sheetData>` content was cut out of
-    // `text` before it was parsed: the rows are then read from one small DOM per run of rows, so
-    // the memory this takes does not grow with the size of the sheet. Without it, they are the
-    // children of `<sheetData>` in the DOM of the whole part.
-    let chunk_open = match rows_text {
-        Some(_) => {
-            if sheet_data_nodes.first_child().is_some() {
-                return Err(XlsxError::Xml(
-                    "sheetData was not cut out of the worksheet XML".to_string(),
-                ));
-            }
-            row_chunk_open_tag(sheet_data_nodes)
-        }
-        None => String::new(),
+/// The number of threads to read `runs` runs of rows of `rows_bytes` bytes in all with.
+fn row_threads(rows_bytes: usize, runs: usize) -> usize {
+    let wanted = match SHEET_ROW_THREADS.load(Ordering::Relaxed) {
+        0 if rows_bytes < ROW_THREADS_MIN_BYTES => 1,
+        0 => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(ROW_THREADS_MAX),
+        given => given,
     };
-    let mut row_chunks = rows_text.map(|rows| RowChunks::new(rows, chunk_bytes));
-    loop {
-        let chunk_text;
-        let chunk_doc;
-        let rows_parent = match row_chunks.as_mut() {
-            None => sheet_data_nodes,
-            Some(chunks) => {
-                let Some(chunk) = chunks.next() else {
-                    break;
-                };
-                chunk_text = [chunk_open.as_str(), chunk, ROW_CHUNK_CLOSE].concat();
-                chunk_doc = roxmltree::Document::parse(&chunk_text)?;
-                chunk_doc.root_element()
-            }
-        };
+    wanted.min(runs)
+}
+
+/// Reads the `<row>` elements of a sheet into its cells: what [`parse_sheet`] builds from
+/// `<sheetData>`, kept apart from it so that the rows can be handed over in several runs, and
+/// several runs can be read at the same time (see [`read_rows_on_threads`]).
+struct RowReader<'a> {
+    sheet_name: &'a str,
+    worksheets: &'a [String],
+    tables: &'a HashMap<String, Table>,
+    defined_names: &'a [DefinedNameS],
+    /// Refuse a cell with a formula. What a formula cell becomes depends on the cells read
+    /// before it (shared formulas, array ranges), so a run of rows read on its own, out of
+    /// order, must not hold any.
+    plain_cells_only: bool,
+    /// The rows that carry a height, a style or the hidden flag.
+    rows: Vec<Row>,
+    sheet_data: SheetData,
+    shared_formulas: Vec<String>,
+    /// Map from the formula index in Excel to the index in IronCalc
+    index_map: HashMap<i32, i32>,
+    /// Cells part of an array formula
+    array_cell: HashMap<(i32, i32), (i32, i32)>,
+}
+
+impl<'a> RowReader<'a> {
+    fn new(
+        sheet_name: &'a str,
+        worksheets: &'a [String],
+        tables: &'a HashMap<String, Table>,
+        defined_names: &'a [DefinedNameS],
+    ) -> Self {
+        RowReader {
+            sheet_name,
+            worksheets,
+            tables,
+            defined_names,
+            plain_cells_only: false,
+            rows: Vec::new(),
+            sheet_data: SheetData::new(),
+            shared_formulas: Vec::new(),
+            index_map: HashMap::new(),
+            array_cell: HashMap::new(),
+        }
+    }
+
+    /// Reads the `<row>` children of `rows_parent`, after the rows read before.
+    ///
+    /// Inline strings and formula string results are added to `shared_strings` through
+    /// `string_index`.
+    fn read_rows(
+        &mut self,
+        rows_parent: Node,
+        shared_strings: &mut Vec<String>,
+        string_index: &mut SharedStringIndex,
+    ) -> Result<(), XlsxError> {
+        let sheet_name = self.sheet_name;
+        let worksheets = self.worksheets;
+        let tables = self.tables;
+        let defined_names = self.defined_names;
+        let plain_cells_only = self.plain_cells_only;
+        let rows = &mut self.rows;
+        let sheet_data = &mut self.sheet_data;
+        let shared_formulas = &mut self.shared_formulas;
+        let index_map = &mut self.index_map;
+        let array_cell = &mut self.array_cell;
+
+        let default_row_height = 14.5;
+
         for row in rows_parent.children() {
             // This is the row number 1-indexed
             let mut row_index = match get_attribute(&row, "r") {
@@ -1132,7 +1186,8 @@ fn parse_sheet(
             // Unused attributes:
             // * thickBot, thickTop, ph, collapsed, outlineLevel
 
-            let mut data_row = RowCells::new();
+            let mut data_row =
+                RowCells::with_capacity(row.children().filter(|n| n.is_element()).count());
 
             // 18.3.1.4 c (Cell)
             // Child Elements:
@@ -1248,6 +1303,11 @@ fn parse_sheet(
                 let fs: Vec<Node> = cell.children().filter(|n| n.has_tag_name("f")).collect();
                 let mut formula_index = -1;
                 let mut array_kind = CellArrayKind::None;
+                if plain_cells_only && !fs.is_empty() {
+                    return Err(XlsxError::Xml(
+                        "a formula in rows that are read as plain values".to_string(),
+                    ));
+                }
                 if fs.len() == 1 {
                     // formula types:
                     // 18.18.6 ST_CellFormulaType (Formula Type)
@@ -1438,10 +1498,244 @@ fn parse_sheet(
                 ));
             }
         }
-        if row_chunks.is_none() {
-            break;
+        Ok(())
+    }
+}
+
+/// What reading one run of rows on its own gives (see [`read_rows_on_threads`]).
+struct RowRun {
+    /// The rows that carry a height, a style or the hidden flag.
+    rows: Vec<Row>,
+    /// The cells. A cell holding one of `strings` has `first_new_string` plus the string's
+    /// place in `strings` as its shared-string index.
+    sheet_data: SheetData,
+    /// The inline strings of the run, each once, in the order they first come.
+    strings: Vec<String>,
+}
+
+/// Reads one run of rows on its own, for [`read_rows_on_threads`]. `None` when the run cannot be
+/// read on its own: it is not well-formed, it holds a formula, or a cell names a shared string
+/// by an index at or past `first_new_string`.
+fn read_row_run(
+    template: &RowReader,
+    chunk_open: &str,
+    chunk: &str,
+    first_new_string: usize,
+) -> Option<RowRun> {
+    let mut reader = RowReader::new(
+        template.sheet_name,
+        template.worksheets,
+        template.tables,
+        template.defined_names,
+    );
+    reader.plain_cells_only = true;
+    let mut strings = Vec::new();
+    let mut string_index = SharedStringIndex::counting_from(first_new_string);
+
+    let chunk_text = [chunk_open, chunk, ROW_CHUNK_CLOSE].concat();
+    let chunk_doc = roxmltree::Document::parse(&chunk_text).ok()?;
+    reader
+        .read_rows(chunk_doc.root_element(), &mut strings, &mut string_index)
+        .ok()?;
+    if string_index
+        .highest_named
+        .is_some_and(|named| named >= first_new_string as i64)
+    {
+        return None;
+    }
+    Some(RowRun {
+        rows: reader.rows,
+        sheet_data: reader.sheet_data,
+        strings,
+    })
+}
+
+/// Reads the runs of rows `chunks` on `threads` threads and adds what they hold to `reader`,
+/// `shared_strings` and `string_index`, exactly as reading them one after the other does.
+///
+/// Parsing the XML of the rows and building the cells is nearly all the time a big sheet takes
+/// to load, and for a sheet of plain values one run of rows does not depend on another. Only
+/// the shared-string table does: a cell with an inline string holds the place of its text in
+/// the table, and the table grows in the order the texts first come. So each run is read on its
+/// own with a table of its own, and the runs are then joined in their order: the texts of a run
+/// are entered in the workbook's table, and the run's cells are renumbered to it.
+///
+/// A sheet with formulas is not read this way, and neither is one with a cell that names a
+/// shared string past the table of the file (it could mean an inline string of an earlier
+/// run). Returns `false` then, or when a run cannot be read at all, with nothing changed: the
+/// caller reads the runs one after the other, which also finds the error to report.
+fn read_rows_on_threads(
+    reader: &mut RowReader,
+    chunk_open: &str,
+    chunks: &[&str],
+    threads: usize,
+    shared_strings: &mut Vec<String>,
+    string_index: &mut SharedStringIndex,
+) -> bool {
+    let first_new_string = shared_strings.len();
+    if first_new_string > (i32::MAX / 2) as usize {
+        return false;
+    }
+
+    let next = AtomicUsize::new(0);
+    let gave_up = AtomicBool::new(false);
+    let template: &RowReader = reader;
+    let read_by_thread: Vec<Option<Vec<(usize, RowRun)>>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut read = Vec::new();
+                    while !gave_up.load(Ordering::Relaxed) {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(chunk) = chunks.get(at) else {
+                            break;
+                        };
+                        match read_row_run(template, chunk_open, chunk, first_new_string) {
+                            Some(run) => read.push((at, run)),
+                            None => gave_up.store(true, Ordering::Relaxed),
+                        }
+                    }
+                    read
+                })
+            })
+            .collect();
+        // a thread that panicked gives `None`
+        workers
+            .into_iter()
+            .map(|worker| worker.join().ok())
+            .collect()
+    });
+    if gave_up.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut runs: Vec<(usize, RowRun)> = Vec::with_capacity(chunks.len());
+    for read in read_by_thread {
+        match read {
+            Some(read) => runs.extend(read),
+            None => return false,
         }
     }
+    if runs.len() != chunks.len() {
+        return false;
+    }
+    runs.sort_unstable_by_key(|(at, _)| *at);
+
+    let first_new_string = first_new_string as i32;
+    for (_, run) in runs {
+        let place_in_table: Vec<i32> = run
+            .strings
+            .into_iter()
+            .map(|text| string_index.intern_owned(shared_strings, text) as i32)
+            .collect();
+        reader.rows.extend(run.rows);
+        for (row_index, mut cells) in run.sheet_data {
+            for cell in cells.values_mut() {
+                if let Cell::SharedString { si, .. } = cell {
+                    if *si >= first_new_string {
+                        *si = place_in_table[(*si - first_new_string) as usize];
+                    }
+                }
+            }
+            reader.sheet_data.insert(row_index, cells);
+        }
+    }
+    #[cfg(test)]
+    SHEETS_READ_ON_THREADS.with(|count| count.set(count.get() + 1));
+    true
+}
+
+/// Builds the worksheet from the XML of its part.
+///
+/// `text` is the whole part and `rows_text` is `None`; or `text` is the part with the content
+/// of `<sheetData>` cut out, and `rows_text` is that content, to be read in runs of rows of
+/// about `chunk_bytes` (see [`load_sheet`]).
+#[allow(clippy::too_many_arguments)]
+fn parse_sheet(
+    text: &str,
+    rows_text: Option<&str>,
+    chunk_bytes: usize,
+    settings: &SheetSettings,
+    worksheets: &[String],
+    tables: &HashMap<String, Table>,
+    shared_strings: &mut Vec<String>,
+    string_index: &mut SharedStringIndex,
+    defined_names: &[DefinedNameS],
+    theme: &Theme,
+    dxfs: &mut Vec<Dxf>,
+) -> Result<(Worksheet, bool), XlsxError> {
+    let sheet_name = &settings.name;
+    let sheet_id = settings.id;
+    let state = &settings.state;
+
+    let doc = roxmltree::Document::parse(text)?;
+    let ws = doc
+        .root()
+        .first_child()
+        .ok_or_else(|| XlsxError::Xml("Corrupt XML structure".to_string()))?;
+
+    let dimension = load_dimension(ws);
+
+    let sheet_view = get_sheet_view(ws);
+
+    let cols = load_columns(ws)?;
+    let color = load_sheet_color(ws, theme)?;
+
+    // sheetData
+    // <row r="1" spans="1:15" x14ac:dyDescent="0.35">
+    //     <c r="A1" t="s">
+    //         <v>0</v>
+    //     </c>
+    //     <c r="D1">
+    //         <f>C1+1</f>
+    //     </c>
+    // </row>
+
+    let sheet_data_nodes = ws
+        .children()
+        .filter(|n| n.has_tag_name("sheetData"))
+        .collect::<Vec<Node>>()[0];
+
+    // Where the rows come from. With `rows_text` the part's `<sheetData>` content was cut out of
+    // `text` before it was parsed: the rows are then read from one small DOM per run of rows, so
+    // the memory this takes does not grow with the size of the sheet, and several runs can be
+    // read at the same time. Without it, they are the children of `<sheetData>` in the DOM of
+    // the whole part.
+    let mut reader = RowReader::new(sheet_name, worksheets, tables, defined_names);
+    match rows_text {
+        None => reader.read_rows(sheet_data_nodes, shared_strings, string_index)?,
+        Some(rows_text) => {
+            if sheet_data_nodes.first_child().is_some() {
+                return Err(XlsxError::Xml(
+                    "sheetData was not cut out of the worksheet XML".to_string(),
+                ));
+            }
+            let chunk_open = row_chunk_open_tag(sheet_data_nodes);
+            let chunks: Vec<&str> = RowChunks::new(rows_text, chunk_bytes).collect();
+            let threads = row_threads(rows_text.len(), chunks.len());
+            let read = threads > 1
+                && read_rows_on_threads(
+                    &mut reader,
+                    &chunk_open,
+                    &chunks,
+                    threads,
+                    shared_strings,
+                    string_index,
+                );
+            if !read {
+                for &chunk in &chunks {
+                    let chunk_text = [chunk_open.as_str(), chunk, ROW_CHUNK_CLOSE].concat();
+                    let chunk_doc = roxmltree::Document::parse(&chunk_text)?;
+                    reader.read_rows(chunk_doc.root_element(), shared_strings, string_index)?;
+                }
+            }
+        }
+    }
+    let RowReader {
+        rows,
+        sheet_data,
+        shared_formulas,
+        ..
+    } = reader;
 
     let merge_cells = load_merge_cells(ws)?;
 
@@ -1568,7 +1862,9 @@ pub(super) fn load_sheets<R: Read + std::io::Seek>(
 mod tests {
     use std::sync::{atomic::Ordering, Mutex};
 
-    use super::{split_sheet_data, RowChunks, SHEET_CHUNK_BYTES};
+    use super::{
+        split_sheet_data, RowChunks, SHEETS_READ_ON_THREADS, SHEET_CHUNK_BYTES, SHEET_ROW_THREADS,
+    };
     use crate::import::load_from_xlsx_bytes;
     use crate::import::worksheets::{get_sheet_view, parse_reference};
 
@@ -1679,23 +1975,157 @@ mod tests {
                 continue;
             }
             let bytes = std::fs::read(&path).unwrap();
-            let load = |chunk_bytes: usize| {
+            let load = |chunk_bytes: usize, threads: usize| {
                 SHEET_CHUNK_BYTES.store(chunk_bytes, Ordering::Relaxed);
+                SHEET_ROW_THREADS.store(threads, Ordering::Relaxed);
                 load_from_xlsx_bytes(&bytes, "workbook", "en", "UTC").map_err(|e| e.to_string())
             };
-            let whole = load(0);
+            let whole = load(0, 1);
             for chunk_bytes in [1, 300, default_bytes] {
-                assert_eq!(
-                    load(chunk_bytes),
-                    whole,
-                    "{} in chunks of {chunk_bytes} bytes",
-                    path.display()
-                );
+                // On one thread, and with the runs of rows shared out among three. Most of these
+                // workbooks have formulas, which sends the second back to the first.
+                for threads in [1, 3] {
+                    assert_eq!(
+                        load(chunk_bytes, threads),
+                        whole,
+                        "{} in chunks of {chunk_bytes} bytes on {threads} threads",
+                        path.display()
+                    );
+                }
             }
             compared += 1;
         }
         SHEET_CHUNK_BYTES.store(default_bytes, Ordering::Relaxed);
+        SHEET_ROW_THREADS.store(0, Ordering::Relaxed);
         assert!(compared > 5, "the test workbooks were not found");
+    }
+
+    /// `original` with the XML of its first sheet part put through `change`.
+    fn with_sheet1(original: &[u8], change: impl Fn(String) -> String) -> Vec<u8> {
+        use std::io::{Cursor, Read, Write};
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(original)).unwrap();
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut changed = false;
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).unwrap();
+            let name = file.name().to_string();
+            if file.is_dir() {
+                writer
+                    .add_directory(name, zip::write::FileOptions::default())
+                    .unwrap();
+                continue;
+            }
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).unwrap();
+            if name == "xl/worksheets/sheet1.xml" {
+                content = change(String::from_utf8(content).unwrap()).into_bytes();
+                changed = true;
+            }
+            writer
+                .start_file(name, zip::write::FileOptions::default())
+                .unwrap();
+            writer.write_all(&content).unwrap();
+        }
+        assert!(changed);
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// A sheet of `rows` rows of plain values of every kind: inline strings that are new in each
+    /// row and ones that come again and again, numbers, string results without a formula (which
+    /// are entered in the shared strings too), booleans, and rows with a height. With
+    /// `table_string`, some cells name the first string of the file's own table; with
+    /// `odd_string`, one cell in the middle names the shared string of that index.
+    fn plain_sheet_xml(rows: usize, table_string: bool, odd_string: Option<usize>) -> String {
+        let mut xml = format!(r#"<worksheet xmlns="{MAIN_NS}"><sheetData>"#);
+        for r in 1..=rows {
+            let height = if r % 7 == 0 {
+                r#" ht="30" customHeight="1""#
+            } else {
+                ""
+            };
+            let group = r % 5;
+            let code = r % 11;
+            xml.push_str(&format!(
+                r#"<row r="{r}"{height}><c r="A{r}" t="inlineStr"><is><t>item {r}</t></is></c><c r="B{r}" t="inlineStr"><is><t>group {group}</t></is></c><c r="C{r}"><v>{r}.5</v></c><c r="D{r}" t="str"><v>קוד {code}</v></c><c r="E{r}" t="b"><v>1</v></c>"#
+            ));
+            if table_string && r % 3 == 0 {
+                xml.push_str(&format!(r#"<c r="F{r}" t="s"><v>0</v></c>"#));
+            }
+            if let Some(index) = odd_string {
+                if r == rows / 2 {
+                    xml.push_str(&format!(r#"<c r="G{r}" t="s"><v>{index}</v></c>"#));
+                }
+            }
+            xml.push_str("</row>");
+        }
+        xml.push_str("</sheetData></worksheet>");
+        xml
+    }
+
+    /// A sheet of plain values is read on several threads, and loads to exactly what one thread
+    /// makes of it: the same cells, and the same shared strings in the same order.
+    #[test]
+    fn plain_rows_load_the_same_on_several_threads() {
+        let original = std::fs::read("tests/dynamic_arrays.xlsx").unwrap();
+
+        let _guard = CHUNK_SIZE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let default_bytes = SHEET_CHUNK_BYTES.load(Ordering::Relaxed);
+        // The workbook, and how many sheets were read on more than one thread to load it.
+        let load = |bytes: &[u8], chunk_bytes: usize, threads: usize| {
+            SHEET_CHUNK_BYTES.store(chunk_bytes, Ordering::Relaxed);
+            SHEET_ROW_THREADS.store(threads, Ordering::Relaxed);
+            let before = SHEETS_READ_ON_THREADS.with(|count| count.get());
+            let workbook = load_from_xlsx_bytes(bytes, "workbook", "en", "UTC").unwrap();
+            (
+                workbook,
+                SHEETS_READ_ON_THREADS.with(|count| count.get()) - before,
+            )
+        };
+        let table_len = load(&original, 0, 1).0.shared_strings.len();
+
+        let plain = with_sheet1(&original, |_| plain_sheet_xml(400, table_len > 0, None));
+        let (whole, _) = load(&plain, 0, 1);
+        let sheet = &whole.worksheets[0];
+        assert_eq!(sheet.sheet_data.len(), 400);
+        assert_eq!(sheet.rows.len(), 400 / 7);
+        // 400 items, 5 groups and 11 codes, after the strings of the file's own table
+        assert_eq!(whole.shared_strings.len(), table_len + 400 + 5 + 11);
+        assert_eq!(whole.shared_strings[table_len], "item 1");
+        assert_eq!(whole.shared_strings[table_len + 1], "group 1");
+        assert_eq!(whole.shared_strings[table_len + 2], "קוד 1");
+        assert_eq!(whole.shared_strings[table_len + 3], "item 2");
+
+        let (one_thread, on_threads) = load(&plain, 300, 1);
+        assert_eq!(on_threads, 0);
+        assert_eq!(one_thread, whole);
+        for threads in [2, 4] {
+            for chunk_bytes in [1, 300, 5000] {
+                let (several, on_threads) = load(&plain, chunk_bytes, threads);
+                assert_eq!(
+                    on_threads, 1,
+                    "runs of {chunk_bytes} bytes were not read on {threads} threads"
+                );
+                assert_eq!(
+                    several, whole,
+                    "runs of {chunk_bytes} bytes on {threads} threads"
+                );
+            }
+        }
+
+        // One cell names a shared string past the table of the file. Read in order, that is the
+        // third inline string of the sheet; a run read on its own cannot know. So the sheet is
+        // read on one thread.
+        let odd = with_sheet1(&original, |_| {
+            plain_sheet_xml(400, table_len > 0, Some(table_len + 2))
+        });
+        let (whole, _) = load(&odd, 0, 1);
+        let (several, on_threads) = load(&odd, 300, 4);
+        assert_eq!(on_threads, 0);
+        assert_eq!(several, whole);
+
+        SHEET_CHUNK_BYTES.store(default_bytes, Ordering::Relaxed);
+        SHEET_ROW_THREADS.store(0, Ordering::Relaxed);
     }
 
     /// A cut in the wrong place (here: at a `</row>` inside a comment) leaves a run of rows that
